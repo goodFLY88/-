@@ -107,7 +107,7 @@ def _patch_pil_rectangle():
 
 _patch_pil_rectangle()
 
-APP_VERSION = "v1.3.15"
+APP_VERSION = "v1.3.16"
 
 
 def _append_diag(text):
@@ -887,34 +887,11 @@ class CourseSelectScreen(MDScreen):
         self.course_box.bind(minimum_height=self.course_box.setter("height"))
         self.list.add_widget(self.course_box)
 
-        # 区块：操作
-        self.list.add_widget(section_label("操作"))
-        op_pad = MDBoxLayout(size_hint_y=None, height=dp(58),
-                             padding=(dp(16), dp(4)))
-        self.action_btn = primary_button(action_label, height=dp(50))
-        self.action_btn.bind(on_release=lambda *_: self.do_action())
-        op_pad.add_widget(self.action_btn)
-        self.list.add_widget(op_pad)
-        if action_key == "sign":
-            cp = MDBoxLayout(size_hint_y=None, height=dp(54),
-                             padding=(dp(16), dp(4)))
-            self.custom_btn = primary_button("自定义改签", height=dp(46), bg=SEPARATOR)
-            self.custom_btn.text_color = TEXT_MAIN
-            self.custom_btn.bind(on_release=lambda *_: self.custom_sign())
-            cp.add_widget(self.custom_btn)
-            self.list.add_widget(cp)
-            mp = MDBoxLayout(size_hint_y=None, height=dp(54),
-                             padding=(dp(16), dp(4)))
-            self.monitor_btn = primary_button("启动自动监听签到", height=dp(46), bg=GREEN)
-            self.monitor_btn.bind(on_release=lambda *_: self.toggle_monitor())
-            mp.add_widget(self.monitor_btn)
-            self.list.add_widget(mp)
-
         # 区块：日志（卡片自适应高度，随外层一起滚动）
         self.list.add_widget(section_label("运行日志"))
         log_wrap = MDBoxLayout(size_hint_y=None, padding=(dp(16), dp(4)))
         log_wrap.bind(minimum_height=log_wrap.setter("height"))
-        self.log = MDLabel(text="选择课程后点按钮开始", size_hint_y=None, markup=True,
+        self.log = MDLabel(text="选择课程后点按钮开始\n", size_hint_y=None, markup=True,
                            halign="left", valign="top", theme_text_color="Custom",
                            text_color=TEXT_MAIN, padding=(dp(12), dp(10)))
         log_card = make_card(padding=(dp(4), dp(4), dp(4), dp(4)))
@@ -930,35 +907,106 @@ class CourseSelectScreen(MDScreen):
 
         self.course_scroll.add_widget(self.list)
         root.add_widget(self.course_scroll)
+
+        # 底部固定操作条：按钮不再跟着列表滚走
+        # （之前按钮在滚动区里，日志一长"一键签到"就被顶出屏幕）
+        self.bottom = MDBoxLayout(orientation="vertical", size_hint_y=None,
+                                  padding=(dp(16), dp(6), dp(16), dp(8)),
+                                  spacing=dp(6))
+        self.action_btn = primary_button(action_label, height=dp(50))
+        self.action_btn.bind(on_release=lambda *_: self.do_action())
+        self.bottom.add_widget(self.action_btn)
+        self.bottom.height = dp(64)
+        if action_key == "sign":
+            sub = MDBoxLayout(size_hint_y=None, height=dp(44), spacing=dp(10))
+            self.custom_btn = primary_button("自定义改签", height=dp(44), bg=SEPARATOR)
+            self.custom_btn.text_color = TEXT_MAIN
+            self.custom_btn.size_hint_x = 0.5
+            self.custom_btn.bind(on_release=lambda *_: self.custom_sign())
+            sub.add_widget(self.custom_btn)
+            self.monitor_btn = primary_button("自动监听", height=dp(44), bg=GREEN)
+            self.monitor_btn.size_hint_x = 0.5
+            self.monitor_btn.bind(on_release=lambda *_: self.toggle_monitor())
+            sub.add_widget(self.monitor_btn)
+            self.bottom.add_widget(sub)
+            self.bottom.height = dp(114)
+        root.add_widget(self.bottom)
         self.add_widget(root)
 
     def on_pre_enter(self):
         # 未登录保护:功能页不允许在未登录状态使用
         if not self.app.client or not self.app.client.user_info:
-            self.append("!! 请先登录")
+            self.append("!! 请先登录", "error")
             Clock.schedule_once(lambda dt: self.app.goto("login"), 0)
             return
-        # 只清课程区！clear_widgets 会连按钮/日志一起清掉（真机踩过）
+        self.reload_courses()
+
+    def reload_courses(self):
+        """拉课程列表。加载/失败/空三态分开，失败可重试。
+
+        之前异常被吞成空列表，界面一律显示"(未找到课程)"，
+        用户分不清是没课还是网络挂了。
+        """
+        if getattr(self, "_courses_loading", False):
+            return
+        self._courses_loading = True
+        self._course_state("loading")
+        self.courses = []
+
+        def work():
+            err = None
+            try:
+                data = self.app.client.get_my_courses() or []
+            except Exception as e:
+                data, err = [], e
+
+            def _ui(dt):
+                self._courses_loading = False
+                if err is not None:
+                    self._course_state("error", str(err))
+                    return
+                self.courses = data
+                self.show_courses()
+            Clock.schedule_once(_ui, 0)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _course_state(self, kind, msg=""):
+        """课程区状态：loading / error / empty，三者互斥。"""
         self.course_box.clear_widgets()
         self.course_scroll.tap_rows = []
-        self.course_box.add_widget(MDLabel(text="加载课程中...", theme_text_color="Custom",
-                                           text_color=TEXT_SUB, size_hint_y=None,
-                                           height=dp(48), padding=(dp(14), dp(12))))
-        def work():
+        if kind == "loading":
+            row = MDBoxLayout(size_hint_y=None, height=dp(52), padding=(dp(16), dp(14)),
+                              spacing=dp(8))
             try:
-                self.courses = self.app.client.get_my_courses() or []
+                from kivymd.uix.spinner import MDSpinner
+                row.add_widget(MDSpinner(size_hint=(None, None), size=(dp(20), dp(20)),
+                                         pos_hint={"center_y": .5}, active=True,
+                                         color=PRIMARY))
             except Exception:
-                self.courses = []
-            Clock.schedule_once(lambda dt: self.show_courses(), 0)
-        threading.Thread(target=work, daemon=True).start()
+                pass
+            row.add_widget(MDLabel(text=msg or "正在加载课程…", theme_text_color="Custom",
+                                   text_color=TEXT_SUB, size_hint_y=None, height=dp(26)))
+            self.course_box.add_widget(row)
+        elif kind == "error":
+            card = make_card(padding=(dp(16), dp(12), dp(16), dp(12)))
+            card.add_widget(MDLabel(text=f"课程加载失败：{msg}", theme_text_color="Custom",
+                                    text_color=RED, size_hint_y=None, height=dp(44),
+                                    shorten=True, shorten_from="right"))
+            retry = primary_button("重试", height=dp(44))
+            retry.bind(on_release=lambda *_: self.reload_courses())
+            card.add_widget(retry)
+            self.course_box.add_widget(card)
+        else:
+            self.course_box.add_widget(MDLabel(text="该账号下没有课程", theme_text_color="Custom",
+                                               text_color=TEXT_SUB, size_hint_y=None,
+                                               height=dp(48), padding=(dp(14), dp(12))))
 
     def show_courses(self):
         self.course_box.clear_widgets()
         self.course_scroll.tap_rows = []
         if not self.courses:
-            self.course_box.add_widget(MDLabel(text="(未找到课程)", theme_text_color="Custom",
-                                               text_color=TEXT_SUB, size_hint_y=None,
-                                               height=dp(48), padding=(dp(14), dp(12))))
+            self._course_state("empty")
             return
         for c in self.courses:
             ctype = c.get('_courseType', '?')
@@ -987,18 +1035,34 @@ class CourseSelectScreen(MDScreen):
         self.log.text = f"[b][color=3B82F6]已选：{course.get('courseName','')}[/color][/b]\n"
         self.append(f">> 已选课程：{course.get('courseName','')}，请点下方按钮操作")
 
-    def append(self, text):
-        # 智能配色：错误红、成功/完成绿、进度蓝、其余灰
+    def append(self, text, level=None):
+        """追加一行日志。
+
+        level: "error" / "ok" / "info" / "plain"，不传则按文案推断。
+        不只靠颜色：每级带符号前缀（× √ → ·），截图、色弱都能分辨；
+        关键词里补了"未生效""不支持"，避免"补签未生效"被当成普通行。
+        """
         t = text
-        if t.startswith("!!") or "失败" in t or "出错" in t:
-            color = "E53935"
-        elif "成功" in t or "完成" in t or "已签" in t:
-            color = "43A047"
-        elif t.startswith(">>") or t.startswith("[发现"):
-            color = "2196F3"
-        else:
-            color = "616161"
-        self.log.text += f"[color={color}]{t}[/color]\n"
+        if level is None:
+            if t.startswith("!!") or "未生效" in t or "失败" in t or "出错" in t or "不支持" in t:
+                level = "error"
+            elif "成功" in t or "完成" in t or "已签" in t:
+                level = "ok"
+            elif t.startswith(">>") or t.startswith("[发现"):
+                level = "info"
+            else:
+                level = "plain"
+        color, mark = {
+            "error": ("E53935", "× "),
+            "ok": ("2E9E5B", "√ "),
+            "info": ("2196F3", "→ "),
+            "plain": ("616161", "· "),
+        }.get(level, ("616161", "· "))
+        for lead in ("!!", ">>", "× ", "√ ", "→ "):
+            if t.startswith(lead):
+                t = t[len(lead):].lstrip()
+                break
+        self.log.text += f"[color={color}]{mark}{t}[/color]\n"
 
     def do_action(self):
         if not self.selected_course:
@@ -1064,7 +1128,7 @@ class CourseSelectScreen(MDScreen):
     def toggle_monitor(self):
         if self._monitoring:
             self._monitoring = False
-            self.monitor_btn.text = "启动自动监听签到"
+            self.monitor_btn.text = "自动监听"
             self.monitor_btn.md_bg_color = GREEN
             self.append(">> 已停止自动监听")
         else:
@@ -1152,13 +1216,21 @@ class CourseSelectScreen(MDScreen):
         self.app.screens["signpick"].load(items, self._sign_ctx)
         self.app.goto("signpick")
 
-    def _pick_sign_status(self, sign):
-        try:
-            if getattr(self, "_dialog", None):
-                self._dialog.dismiss()
-        except Exception:
-            pass
+    def _close_dialog(self):
+        """关闭当前弹层并把引用清空（只允许一个活跃弹层）。
+
+        快速连点时旧弹层可能还挂在窗口上，出现两个叠在一起的对话框。
+        """
+        d = getattr(self, "_dialog", None)
         self._dialog = None
+        if d is not None:
+            try:
+                d.dismiss()
+            except Exception:
+                pass
+
+    def _pick_sign_status(self, sign):
+        self._close_dialog()
         layout = BoxLayout(orientation="vertical", spacing=dp(8), size_hint_y=None)
         layout.bind(minimum_height=layout.setter("height"))
         title_line = f"{sign.get('teachDate','')} {sign.get('teachTitle','')}".strip()
@@ -1176,9 +1248,16 @@ class CourseSelectScreen(MDScreen):
         from kivy.uix.gridlayout import GridLayout
         grid = GridLayout(cols=2, spacing=dp(8), size_hint_y=None)
         grid.bind(minimum_height=grid.setter("height"))
+        # 当前状态置灰并标注，避免用户不知道"现在是哪个"而点错
+        cur = str(sign.get("myStatus", "0"))
         for st, label in SIGN_STATUS_MAP.items():
-            btn = primary_button(label, height=dp(50))
-            btn.bind(on_release=lambda x, s=sign, st=st: self._do_custom_sign(s, st))
+            if st == cur:
+                btn = primary_button(f"{label}（当前）", height=dp(50), bg=SEPARATOR)
+                btn.text_color = TEXT_SUB
+                btn.disabled = True
+            else:
+                btn = primary_button(label, height=dp(50))
+                btn.bind(on_release=lambda x, s=sign, st=st: self._do_custom_sign(s, st))
             grid.add_widget(btn)
         layout.add_widget(grid)
         cancel = MDFlatButton(text="取消", size_hint=(1, None), height=dp(40))
@@ -1188,12 +1267,7 @@ class CourseSelectScreen(MDScreen):
         self._dialog.open()
 
     def _cancel_pick(self):
-        try:
-            if getattr(self, "_dialog", None):
-                self._dialog.dismiss()
-        except Exception:
-            pass
-        self._dialog = None
+        self._close_dialog()
         # 从整页选择记录过来时，取消后回到签到页
         if self.app.sm.current == "signpick":
             self.app.goto("sign")
@@ -1205,8 +1279,7 @@ class CourseSelectScreen(MDScreen):
         补签则调用 do_sign / do_sign_ended（服务端按正常签到流程落记录），
         对没有记录或改签不生效的签到更可靠。
         """
-        if getattr(self, "_dialog", None):
-            self._dialog.dismiss()
+        self._close_dialog()
         if self.app.sm.current == "signpick":
             self.app.goto("sign")
         cid, ciid, coid = self._sign_ctx
@@ -1228,7 +1301,8 @@ class CourseSelectScreen(MDScreen):
                 ok = r.get("code") == 200
                 msg = r.get("msg", "")
                 def _ui(dt):
-                    self.append(f"  {'补签成功' if ok else '补签失败'}: {msg}")
+                    self.append(f"{'补签成功' if ok else '补签失败'}: {msg}",
+                                "ok" if ok else "error")
                     if ok:
                         try:
                             self.app.screens["signpick"].update_status(sign, "1")
@@ -1241,7 +1315,7 @@ class CourseSelectScreen(MDScreen):
         threading.Thread(target=work, daemon=True).start()
 
     def _do_custom_sign(self, sign, status_type):
-        if getattr(self, "_dialog", None): self._dialog.dismiss()
+        self._close_dialog()
         # 从整页选择记录过来：执行后回到签到页看日志
         if self.app.sm.current == "signpick":
             self.app.goto("sign")
@@ -1293,14 +1367,17 @@ class CourseSelectScreen(MDScreen):
                         except Exception:
                             s["isEnded"] = True
                     r = one_click_sign(client, s)
+                    _ok = r.get("code") == 200
                     Clock.schedule_once(lambda dt: self.append(
-                        f"  {'成功' if r.get('code')==200 else '失败'}(走签到通道): {r.get('msg','')}"), 0)
+                        f"{'签到成功' if _ok else '签到失败'}(走签到通道): {r.get('msg','')}",
+                        "ok" if _ok else "error"), 0)
                     return
                 r = do_sign_action(client, payload)
                 ok = r.get("code") == 200
                 msg = r.get("msg", "")
                 def _ui(dt):
-                    self.append(f"  {'成功' if ok else '失败'}: {msg}")
+                    self.append(f"{'改签成功' if ok else '改签失败'}: {msg}",
+                                "ok" if ok else "error")
                     if ok:
                         # 就地刷新列表里的这条状态，用户不用再拉一次才看到
                         try:
