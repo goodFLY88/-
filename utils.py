@@ -1,6 +1,8 @@
 """通用工具模块:日志、格式化、输入校验。"""
 
+import os
 import sys
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -14,6 +16,48 @@ _LEVEL_COLORS = {
 }
 _RESET = "\033[0m"
 
+# 落盘日志文件；CLI 下不设置，只在 App 里由 setup_file_log() 打开。
+# 息屏后进程被系统杀掉时，内存里的日志会一起消失，必须留一份在磁盘上。
+LOG_FILE: Optional[str] = None
+LOG_KEEP_DAYS = 3
+
+
+def setup_file_log(log_dir: str, keep_days: int = LOG_KEEP_DAYS) -> Optional[str]:
+    """打开按天切分的日志文件，并清掉超过 keep_days 的旧文件。
+
+    返回当前日志路径；目录不可写时返回 None（日志退回只打印，不影响业务）。
+    """
+    global LOG_FILE
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        cutoff = time.time() - keep_days * 86400
+        for name in os.listdir(log_dir):
+            if not (name.startswith("app-") and name.endswith(".log")):
+                continue
+            p = os.path.join(log_dir, name)
+            try:
+                if os.path.getmtime(p) < cutoff:
+                    os.remove(p)
+            except Exception:
+                pass
+        LOG_FILE = os.path.join(log_dir, "app-%s.log" % time.strftime("%Y-%m-%d"))
+        return LOG_FILE
+    except Exception:
+        LOG_FILE = None
+        return None
+
+
+def _write_file(level: str, msg: str) -> None:
+    if not LOG_FILE:
+        return
+    try:
+        line = "%s [%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                 level, msg)
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
 
 def log(msg: str, level: str = "INFO") -> None:
     """统一日志输出,带时间戳和级别颜色。
@@ -21,13 +65,20 @@ def log(msg: str, level: str = "INFO") -> None:
     :param msg: 日志内容
     :param level: INFO / SUCCESS / WARNING / ERROR / DEBUG
     """
-    color = _LEVEL_COLORS.get(level, "")
-    ts = datetime.now().strftime("%H:%M:%S")
-    # Windows 终端可能不支持 ANSI,检测后降级
-    if sys.platform == "win32" and not _supports_ansi():
-        print(f"[{ts}] [{level}] {msg}", flush=True)
-    else:
-        print(f"{color}[{ts}] [{level}]{_RESET} {msg}", flush=True)
+    # 先落盘：Chaquopy 的后台线程里 stdout 可能不可用，print 会抛异常。
+    # 如果先 print 再写文件，文件日志会一起丢掉——而这正是排查息屏失效
+    # 唯一靠得住的东西。
+    _write_file(level, msg)
+    try:
+        color = _LEVEL_COLORS.get(level, "")
+        ts = datetime.now().strftime("%H:%M:%S")
+        # Windows 终端可能不支持 ANSI,检测后降级
+        if sys.platform == "win32" and not _supports_ansi():
+            print(f"[{ts}] [{level}] {msg}", flush=True)
+        else:
+            print(f"{color}[{ts}] [{level}]{_RESET} {msg}", flush=True)
+    except Exception:
+        pass
 
 
 def _supports_ansi() -> bool:
@@ -41,17 +92,13 @@ def _supports_ansi() -> bool:
         return False
 
 
-APP_VERSION = "1.2.0"
-
-
 def print_banner() -> None:
     """打印程序启动横幅。"""
     banner = (
         "\n" + "=" * 52 + "\n"
-        f"        ICVE_Toolkit v{APP_VERSION}\n"
+        "        ICVE_Toolkit\n"
         "        SPOC / MOOC / 资源库刷课 + 签到改签\n"
-        "        协议: PolyForm Noncommercial 1.0.0 (禁止商用)\n"
-        "        收费代刷、引流变现均属商用,禁止\n"
+        "        协议: CC BY-NC-SA 4.0 (禁止商用)\n"
         + "=" * 52
     )
     print(banner, flush=True)

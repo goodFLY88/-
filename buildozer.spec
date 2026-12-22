@@ -7,10 +7,10 @@ package.domain = com.icve.tool
 source.dir = .
 # 注意:ttf 必须显式列出 —— buildozer 只打包 include_exts 里的扩展名,
 # 漏掉 ttf 会导致 NotoSansSC.ttf 不进 APK,安卓端中文全部变豆腐块
-source.include_exts = py,png,jpg,kv,atlas,ttf,json
-source.exclude_dirs = tests, bin, .git, .github, .buildozer, __pycache__
+source.include_exts = py,png,jpg,kv,atlas,ttf,json,html,css,js,webp
+source.exclude_dirs = tests, bin, .git, .github, .buildozer, __pycache__, logs, cache, release
 
-version = 1.3
+version = 2.14.0
 
 # 版本必须锁定:
 # 1) KivyMD 2.0 是破坏性重构,删除了 1.x 的 OneLineListItem/TwoLineListItem 等
@@ -44,6 +44,8 @@ fullscreen = 0
 
 # 安卓权限
 android.permissions = INTERNET
+# 允许明文 HTTP（WebView 加载本地 127.0.0.1:8931 服务；targetSdk 35+ 默认禁止明文）
+android.extra_manifest_application_arguments = ./manifest_application_arguments.xml
 
 # 目标安卓 SDK 版本。原设 37（Android 17），但 Android 17 目前仍是 preview
 # （Cinnamon Bun），sdkmanager 仓库里没有 platforms;android-37 平台包，

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f3f5f8" id="metaTheme">
+<meta name="format-detection" content="telephone=no,email=no,address=no">
+<title>智慧职教助手</title>
+<link rel="icon" type="image/png" href="/logo-small.png">
+<script>
+(function(){
+  try{
+    var pref=localStorage.getItem('icveTheme')||'auto';
+    var sysDark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+    var dark=pref==='dark'||(pref==='auto'&&sysDark);
+    document.documentElement.setAttribute('data-theme',dark?'dark':'light');
+    document.documentElement.setAttribute('data-theme-pref',pref);
+    var m=document.getElementById('metaTheme');
+    if(m)m.setAttribute('content',dark?'#0b0e13':'#f3f5f8');
+    if(window.ICVEAndroid&&window.ICVEAndroid.setSystemTheme){
+      window.ICVEAndroid.setSystemTheme(dark,dark?'#0b0e13':'#f3f5f8',dark?'#121720':'#ffffff');
+    }
+  }catch(e){}
+})();
+</script>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header id="topbar">
+  <div class="brand">
+    <img class="blogo" src="/logo-small.png" alt="">
+    <div class="brand-txt">
+      <span class="brand-name">智慧职教助手</span>
+    </div>
+  </div>
+  <div class="topright">
+    <button id="taskchip" class="taskchip" hidden onclick="goTab('speed')" aria-label="查看进行中的任务">
+      <i class="dot" aria-hidden="true"></i><span id="chiptxt">刷课中</span>
+    </button>
+    <button id="whoBtn" class="userpill" onclick="onTopUserClick()" aria-label="账号信息">
+      <span id="whoAva" class="up-ava">?</span>
+      <span id="who" class="up-txt">未登录</span>
+    </button>
+  </div>
+</header>
+
+<main id="view" tabindex="-1">
+  <div class="empty">
+    <div class="spin"></div>
+    <div class="empty-t">正在加载…</div>
+  </div>
+</main>
+
+<nav id="tabs" aria-label="主导航">
+  <button data-tab="sign" class="on" aria-label="签到">
+    <span class="tab-pill" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><rect x="3.5" y="4.8" width="17" height="15.4" rx="3"/><path d="M8 3v3.2M16 3v3.2M3.5 9.6h17"/><path d="m8.8 14.6 2.1 2.1 4.4-4.5"/></svg>
+    </span>
+    <span class="tab-lbl">签到</span>
+  </button>
+  <button data-tab="study" aria-label="作业">
+    <span class="tab-pill" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><path d="M7 3.8h7.4L19 8.4v11.8a1.6 1.6 0 0 1-1.6 1.6H7A1.6 1.6 0 0 1 5.4 20.2V5.4A1.6 1.6 0 0 1 7 3.8z"/><path d="M14.2 3.8V8.6H19"/><path d="M8.8 12.8h6.4M8.8 16.4h4.2"/></svg>
+    </span>
+    <span class="tab-lbl">作业</span>
+  </button>
+  <button data-tab="speed" aria-label="刷课">
+    <span class="tab-pill" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><path d="M13 3.2 5.4 13h6l-1 7.8L18.6 11h-6l.4-7.8z"/></svg>
+      <i class="tab-dot" id="speedDot" hidden></i>
+    </span>
+    <span class="tab-lbl">刷课</span>
+  </button>
+  <button data-tab="mine" aria-label="我的">
+    <span class="tab-pill" aria-hidden="true">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="8.2" r="3.6"/><path d="M5 19.6c.7-3.3 3.5-5.2 7-5.2s6.3 1.9 7 5.2"/></svg>
+    </span>
+    <span class="tab-lbl">我的</span>
+  </button>
+</nav>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<div id="sheet" class="sheet-wrap" hidden>
+  <div class="sheet-mask" onclick="onMaskClick()"></div>
+  <div class="sheet" id="sheetBody" role="dialog" aria-modal="true" aria-label="详情弹层"></div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

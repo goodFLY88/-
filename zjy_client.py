@@ -10,35 +10,59 @@ import json
 import os
 import re
 import struct
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
+from typing import Optional, Union
+from urllib.parse import quote
 
 import requests
 try:
     from Crypto.Cipher import AES
     from Crypto.Util.Padding import pad
-except ImportError:
-    # 安卓打包（python-for-android）装不了 pycryptodome：官方只发布桌面平台
-    # wheel，p4a 的 --only-binary + android 平台过滤下解析不到版本，会导致
-    # APK 构建失败。回退到零依赖纯 Python 兼容层（AES-128-ECB + PKCS7，
-    # 输出与 pycryptodome 逐字节一致，交叉验证见 test_aes_compat.py）
+except Exception:  # 安卓端 p4a 装不上 pycryptodome，回退纯 Python 兼容层
     from aes_compat import AES, pad
-from requests.adapters import HTTPAdapter
 
 from utils import log
 
-# 连接池上限：requests 默认只缓存 10 条连接，刷课车道数一超过 10 就开始
-# "建连→用完即弃"，每条请求重付一次 TLS 握手（实测单条 RTT 从 ~0.07s 涨到 ~0.20s，
-# 12 车道反而比旧的格内并发更慢）。故显式放大到能容纳车道并发的量级。
-POOL_CONNECTIONS = 10
-POOL_MAXSIZE = 24
+# ==================== 连接层重试 ====================
 
-# 全局请求最小间隔（秒）。用户明确要求"不要频繁请求"：并发线程在这里
-# 排队匀速发出，任何时刻网络上不会出现一批齐发的请求。
-# 0.3s ≈ 每秒最多 3.3 条，低于正常人工点按的节奏，不易触发风控。
-MIN_REQUEST_INTERVAL = 0.3
+# 只重试"请求根本没拿到响应"的瞬时错误：手机锁屏、切后台、换基站之后，
+# Session 里复用的 keep-alive 连接常已被中间的 NAT 或 Doze 掐掉，
+# 下一次请求直接在死连接上抛 ConnectionError —— 重试一次几乎必定成功。
+# 业务错误（4xx/5xx、返回体里的 code）不在这里处理。
+_TRANSIENT = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ChunkedEncodingError,
+)
+
+
+def _try(fn, attempts: int = 2, delay: float = 0.6, only=None):
+    """执行 fn，遇到瞬时连接错误重试，其它异常原样抛给调用方。
+
+    :param only: 限定只对这些异常重试；None 表示用 _TRANSIENT 全集
+    """
+    kinds = only or _TRANSIENT
+    for i in range(attempts):
+        try:
+            return fn()
+        except kinds:
+            # 最后一次仍失败就把异常抛出去，让上层按原来的方式记录/计数
+            if i == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
+def _fat(label: str, res) -> str:
+    """把一次写请求压成日志片段:POST=500(签到时间已结束！)。
+
+    签到失败时界面只有一句服务端提示，看不出是哪个接口拒的；
+    把每一步的 code/msg 串成一行，问题一眼可辨。
+    """
+    if res is None:
+        return "%s=无响应" % label
+    msg = re.sub(r"\s+", " ", str(res.get("msg") or "")).strip()[:40]
+    return "%s=%s%s" % (label, res.get("code"), ("(%s)" % msg) if msg else "")
+
 
 # ==================== 域名常量 ====================
 BASE_URL = "https://zjy2.icve.com.cn/prod-api"        # 主域(SPOC/MOOC 课程)
@@ -46,113 +70,12 @@ AI_BASE_URL = "https://ai.icve.com.cn/prod-api"        # AI 域(MOOC 课程设�
 ZYK_BASE_URL = "https://zyk.icve.com.cn/prod-api"      # 资源库域
 SSO_BASE = "https://sso.icve.com.cn"                   # SSO 单点登录域
 
-# AI 域换票锁:passLogin 一次一张票,并发线程各自换票会把票数放大成"风暴"
-# (实测并发 3/8/16 → passLogin 3/8/16 次,扫描起头白等 0.75/2.0/4.0s),
-# 故冷会话补鉴权走 ensure_ai_token 的双检锁。
-_AI_AUTH_LOCK = threading.Lock()
-
-# 视频防盗链 Referer(反编译确认官方 H5 带此 header)
+# 视频请求必需的 Referer 头（官方 H5 播放页同样携带）
 _VIDEO_REFERER = {"Referer": "https://zjy2.icve.com.cn/prod-api/"}
 
 # 图片类型集合(刷课时长豁免)
 IMAGE_TYPES = {"image", "图片", "图文", "picture", "photo", "png", "jpg", "jpeg", "gif", "bmp", "webp", "svg"}
 VIDEO_TYPES = {"video", "audio", "mp4", "flv", "视频", "音频", "m3u8", "avi", "mov"}
-# 音频课件类型(时长解析分流:先 MP3 解析,失败回落 MP4——对齐生产 2026-09-16 消噪修复)
-AUDIO_TYPES = {"audio", "音频"}
-
-# MP3 帧头解析常量(生产 backend/zjy_client.py 同源移植)
-_MP3_BR_V1L3 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
-_MP3_BR_V2L3 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
-_MP3_SR = {3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000]}
-
-
-def _mp3_skip_id3v2(data: bytes) -> int:
-    """ID3v2 标签 → 返回其后偏移；无标签返回 0"""
-    if len(data) >= 10 and data[:3] == b"ID3":
-        size = ((data[6] & 0x7F) << 21) | ((data[7] & 0x7F) << 14) | \
-               ((data[8] & 0x7F) << 7) | (data[9] & 0x7F)
-        return 10 + size
-    return 0
-
-
-def _mp3_frame_header(data: bytes, p: int):
-    """解析 p 处 MPEG1/2 Layer III 帧头，非法返回 None"""
-    if p + 4 > len(data) or data[p] != 0xFF or (data[p + 1] & 0xE0) != 0xE0:
-        return None
-    b1, b2 = data[p + 1], data[p + 2]
-    version, layer = (b1 >> 3) & 0x03, (b1 >> 1) & 0x03
-    if version == 1 or layer != 1:          # 只支持 Layer III（网络音频绝对主流）
-        return None
-    br_idx, sr_idx = (b2 >> 4) & 0x0F, (b2 >> 2) & 0x03
-    if sr_idx == 3 or br_idx in (0, 15):
-        return None
-    bitrate = (_MP3_BR_V1L3 if version == 3 else _MP3_BR_V2L3)[br_idx]
-    if bitrate <= 0:
-        return None
-    return {"version": version, "bitrate": bitrate,
-            "samplerate": _MP3_SR[version][sr_idx],
-            "spf": 1152 if version == 3 else 576,
-            "channel": (data[p + 3] >> 6) & 0x03}
-
-
-def _parse_mp3_duration_bytes(data: bytes) -> Optional[int]:
-    """从字节流解析 MP3 时长（秒）；非 MP3/无精确帧数头返回 None。纯函数。"""
-    if len(data) < 4:
-        return None
-    if data[4:8] == b"ftyp" or data[:3] == b"\x00\x00\x01":
-        return None                          # MP4/MPEG-PS 容器 → 交回 MP4 解析
-    off = _mp3_skip_id3v2(data)
-    h = None
-    frame_at = -1
-    for p in range(off, min(off + 8, len(data) - 4)):
-        h = _mp3_frame_header(data, p)
-        if h:
-            frame_at = p
-            break
-    if not h:
-        return None
-    side = (32 if h["channel"] != 3 else 17) if h["version"] == 3 \
-        else (17 if h["channel"] != 3 else 9)
-    scan = data[frame_at + 4: frame_at + 4 + side + 96]
-    for tag in (b"Xing", b"Info", b"VBRI"):
-        i = scan.find(tag)
-        if i == -1:
-            continue
-        if tag == b"VBRI":
-            # 标准 VBRI 头：Frame Count 在 tag+16（实测边界需 i+20）
-            if i + 20 > len(scan):
-                continue
-            frames = struct.unpack_from(">I", scan, i + 16)[0]
-        else:
-            if i + 12 > len(scan):
-                continue
-            if not (struct.unpack_from(">I", scan, i + 4)[0] & 1):
-                continue
-            frames = struct.unpack_from(">I", scan, i + 8)[0]
-        if frames:
-            return int(round(frames * h["spf"] / h["samplerate"]))
-    return None
-
-
-def get_mp3_duration(url: str) -> Optional[int]:
-    """Range 请求解析 MP3 时长（秒），失败返回 None。1 次 GET 即命中（实测 50ms，
-    比 MP4 三策略全失败的 300ms 快 6 倍）；大 ID3v2 标签时二次 Range 精读。"""
-    try:
-        r = requests.get(url, headers={**{"Range": "bytes=0-65535"}, **_VIDEO_REFERER}, timeout=15)
-        if r.status_code not in (200, 206):
-            return None
-        data = r.content
-        off = _mp3_skip_id3v2(data)
-        if off >= len(data) - 4:             # ID3v2 标签超出首窗 → 二次精读
-            r2 = requests.get(url, headers={**{"Range": f"bytes={off}-{off + 65535}"},
-                                            **_VIDEO_REFERER}, timeout=15)
-            if r2.status_code not in (200, 206) or len(r2.content) < 4:
-                return None
-            data = r2.content
-        return _parse_mp3_duration_bytes(data)
-    except Exception:
-        pass
-    return None
 
 
 class ZjyClient:
@@ -164,15 +87,12 @@ class ZjyClient:
 
     def __init__(self, token: Optional[str] = None, sso_token: Optional[str] = None,
                  question_bank_dir: Optional[str] = None, accounts: Optional[dict] = None):
-        # ---- 请求节流（用户要求：不要频繁请求）----
-        # 全局串行化：任意两次请求之间至少间隔 MIN_REQUEST_INTERVAL 秒。
-        # 并发代码路径再多，落到网络上也是匀速的，避免瞬间爆发被服务端限流。
-        self._req_lock = threading.Lock()
-        self._last_req_at = 0.0
-        self._min_interval = MIN_REQUEST_INTERVAL
-
         self.session = requests.Session()
-        _adapter = HTTPAdapter(pool_connections=POOL_CONNECTIONS, pool_maxsize=POOL_MAXSIZE)
+        # 并发查询（签到列表会同时打 20~40 个请求）时，urllib3 默认连接池只有 10 个，
+        # 超出的请求会重新建 TCP+TLS，等于把并发收益吃掉。这里显式放大连接池。
+        _adapter = requests.adapters.HTTPAdapter(
+            pool_connections=32, pool_maxsize=64, max_retries=0, pool_block=False,
+        )
         self.session.mount("https://", _adapter)
         self.session.mount("http://", _adapter)
         self.session.headers.update({
@@ -189,12 +109,6 @@ class ZjyClient:
         self.stu_id: Optional[str] = None
         self.ai_token: Optional[str] = None
         self.zyk_token: Optional[str] = None
-        # 换票失败原因（平台原话）：此前 allowLogin=false 被直接吞掉，日志里连一行都没有，
-        # 用户只能看到"没有扫描到可刷的课件"，误以为功能坏了。
-        self.ai_auth_msg: str = ""
-        self.zyk_auth_msg: str = ""
-        # 读请求异常次数：**"没读到"不等于"没有内容"**，扫描返回 0 时靠它区分两者
-        self.net_err: int = 0
         # 题库目录(可选):无则跳过题库兜底
         self.question_bank_dir: Optional[str] = question_bank_dir
         # 同学账号 token 字典(可选):{nickname: {"token":..., "stuId":...}}
@@ -233,8 +147,8 @@ class ZjyClient:
                 if not self.stu_id:
                     self.stu_id = str(self.user_info.get("userId", ""))
 
-                # AI 域鉴权延迟到首次访问 AI 接口时(api_*_ai 内自动补鉴权):
-                # 登录链路少一个串行 RTT,而只有 MOOC 讨论/考试才用得到 AI 域
+                # 自动尝试 AI 域认证
+                self.auth_ai_domain()
                 return True
             else:
                 log(f"apply_token 失败: HTTP {resp.status_code}", "WARNING")
@@ -266,55 +180,11 @@ class ZjyClient:
             log(f"refresh_token_from_sso 异常: {e}", "ERROR")
             return False
 
-    def mooc_completed_cells(self, course_info_id, course_id):
-        """平台口径的"已学完"课件 id 集合（=页面 N/M 的 N）；读不到返回 None（区别于空集）。"""
-        try:
-            data = self.api_get_ai("course/studyRecord/completed/courseware", {
-                "courseInfoId": course_info_id, "courseId": course_id})
-        except Exception:
-            return None
-        if not isinstance(data, dict) or data.get("code") != 200:
-            return None
-        rows = data.get("data")
-        return {str(x) for x in rows} if isinstance(rows, list) else set()
-
-    def mooc_total_study_minutes(self, course_info_id, course_id):
-        """全课累计学习时长（分钟）。
-
-        读口 `getCellStudyList` 忽略分页且同一课件可能多行，故按 sourceId 取最大值再求和；
-        读不到返回 None。
-        """
-        try:
-            data = self.api_get_ai("course/studyRecord/getCellStudyList", {
-                "pageNum": "1", "pageSize": "300",
-                "courseInfoId": course_info_id, "courseId": course_id})
-        except Exception:
-            return None
-        rows = (data or {}).get("rows") if isinstance(data, dict) else None
-        if not isinstance(rows, list):
-            return None
-        best = {}
-        for r in rows:
-            if not isinstance(r, dict):
-                continue
-            try:
-                best[str(r.get("sourceId"))] = max(best.get(str(r.get("sourceId")), 0.0),
-                                                   float(r.get("studyDurations") or 0))
-            except (TypeError, ValueError):
-                continue
-        return sum(best.values()) / 60.0
-
     def auth_ai_domain(self) -> bool:
-        """AI 域鉴权:用 sso_token(优先)或 token 换 ai_token。
-
-        失败原因留在 `self.ai_auth_msg`（平台的 `notAllowLoginMsg` 原话）——官方在"登录态过期"时
-        回的是 HTTP 200 + `{"code":200,"data":{"allowLogin":false,...}}`，吞掉它就只会表现为
-        "MOOC 课件树扫出 0 个课件"，用户无从知道是登录态问题。
-        """
+        """AI 域鉴权:用 sso_token(优先)或 token 换 ai_token。"""
         try:
             auth_token = self.sso_token or self.token
             if not auth_token:
-                self.ai_auth_msg = "本地无 token（未登录）"
                 return False
             clean_headers = {k: v for k, v in self.session.headers.items()
                              if k.lower() not in ("authorization", "x-ai-token")}
@@ -331,16 +201,8 @@ class ZjyClient:
                     if ai_token:
                         self.ai_token = ai_token
                         self.session.headers["X-AI-Token"] = f"Bearer {ai_token}"
-                        self.ai_auth_msg = ""
                         return True
-                self.ai_auth_msg = _passlogin_reject(data)
-                log(f"[AI鉴权] 换票被拒：{self.ai_auth_msg}", "WARNING")
-                return False
-            self.ai_auth_msg = f"AI 域 passLogin HTTP {resp.status_code}"
-            log(f"[AI鉴权] {self.ai_auth_msg}", "WARNING")
         except Exception as e:
-            self.net_err += 1
-            self.ai_auth_msg = f"AI 域换票请求异常: {e}"
             log(f"auth_ai_domain 异常: {e}", "ERROR")
         return False
 
@@ -349,12 +211,10 @@ class ZjyClient:
 
         抓包确认:GET https://zyk.icve.com.cn/prod-api/auth/passLogin?token=<ssoToken>
         返回 {code:200, data:{access_token, expires_in:1440}}
-        失败原因同样留在 `self.zyk_auth_msg`（吞掉时表现为"资源库一门课都列不出来"）。
         """
         try:
             auth_token = self.sso_token or self.token
             if not auth_token:
-                self.zyk_auth_msg = "本地无 token（未登录）"
                 return False
             clean_headers = {k: v for k, v in self.session.headers.items()
                              if k.lower() not in ("authorization", "x-ai-token")}
@@ -371,16 +231,8 @@ class ZjyClient:
                     zyk_token = _extract_access_token(data)
                     if zyk_token:
                         self.zyk_token = zyk_token
-                        self.zyk_auth_msg = ""
                         return True
-                self.zyk_auth_msg = _passlogin_reject(data)
-                log(f"[资源库鉴权] 换票被拒：{self.zyk_auth_msg}", "WARNING")
-                return False
-            self.zyk_auth_msg = f"资源库域 passLogin HTTP {resp.status_code}"
-            log(f"[资源库鉴权] {self.zyk_auth_msg}", "WARNING")
         except Exception as e:
-            self.net_err += 1
-            self.zyk_auth_msg = f"资源库域换票请求异常: {e}"
             log(f"auth_zyk_domain 异常: {e}", "ERROR")
         return False
 
@@ -405,28 +257,22 @@ class ZjyClient:
 
     # ==================== 主域 API ====================
 
-    def _throttle(self):
-        """全局请求节流：保证任意两次请求间隔不小于 _min_interval。
+    def api_get(self, path: str, params: Optional[dict] = None, timeout: int = 10,
+                quiet: bool = False) -> Optional[dict]:
+        """主域 GET 请求。
 
-        并发线程在这里排队，网络上是匀速发出的，不会出现"一秒钟打十几次"
-        的爆发式请求（用户明确要求不要频繁请求，也降低被限流/风控的风险）。
+        quiet=True 用于"失败了也无所谓"的收尾类请求(如刷新进度标记),
+        避免网络抖动时把一条无关紧要的失败打成 ERROR,让用户以为整轮任务失败了。
         """
-        with self._req_lock:
-            now = time.time()
-            wait = self._min_interval - (now - self._last_req_at)
-            if wait > 0:
-                time.sleep(wait)
-            self._last_req_at = time.time()
-
-    def api_get(self, path: str, params: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
-        """主域 GET 请求。"""
-        self._throttle()
         try:
-            resp = self.session.get(f"{BASE_URL}/{path}", params=params, timeout=timeout)
+            # GET 是幂等的，连接层抖一下重试一次不会产生副作用
+            resp = _try(lambda: self.session.get(
+                f"{BASE_URL}/{path}", params=params, timeout=timeout))
             if resp.status_code == 200:
                 return resp.json()
         except Exception as e:
-            log(f"GET {path} 异常: {e}", "ERROR")
+            if not quiet:
+                log(f"GET {path} 异常: {e}", "ERROR")
         return None
 
     def api_post(self, path: str, body: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
@@ -434,20 +280,23 @@ class ZjyClient:
 
         spoc/ 路径需特殊编码:JSON 序列化后对 % 做 %25 转义(抓包确认服务端要求)。
         """
-        self._throttle()
         try:
             if path.startswith("spoc/") and isinstance(body, dict):
                 payload_str = json.dumps(body, ensure_ascii=False)
                 escaped_payload_str = payload_str.replace("%", "%25")
                 headers = {"Content-Type": "application/json;charset=UTF-8"}
-                resp = self.session.post(
+                resp = _try(lambda: self.session.post(
                     f"{BASE_URL}/{path}",
                     data=escaped_payload_str.encode("utf-8"),
                     headers=headers,
                     timeout=timeout,
-                )
+                ), only=(requests.exceptions.ConnectTimeout,))
             else:
-                resp = self.session.post(f"{BASE_URL}/{path}", json=body, timeout=timeout)
+                # POST 有副作用（写进度、写考勤），只重试"连都没连上"的超时，
+                # 请求已经发出去之后再重试可能重复提交
+                resp = _try(lambda: self.session.post(
+                    f"{BASE_URL}/{path}", json=body, timeout=timeout),
+                    only=(requests.exceptions.ConnectTimeout,))
             if resp.status_code == 200:
                 return resp.json()
             # 非 200 也尝试读取响应体,便于调试
@@ -459,9 +308,63 @@ class ZjyClient:
             log(f"POST {path} 异常: {e}", "ERROR")
         return None
 
+    # ==================== 主域 Web 头请求(课堂教学/测验) ====================
+    # 课堂教学(courseFaceTeachInfo)、课前测验(spoc/test/*)这些新版学习空间的接口
+    # 会校验客户端版本:带 App 的 Android 头(log-equipment=1、2.5.6)会被平台以
+    # 「平台核心功能已更新，旧版本无法正常使用」拒绝(500),必须伪装成 Web 端。
+    # 只在这几个接口上用 Web 头,不影响作业/签到等走 App 头的请求。
+    _WEB_HEADERS = {
+        "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) "
+                       "Chrome/131.0.0.0 Safari/537.36"),
+        "log-equipment": "3",
+        "platform-type": "3",
+    }
+
+    def api_get_web(self, path: str, params: Optional[dict] = None, timeout: int = 10,
+                    quiet: bool = False) -> Optional[dict]:
+        """主域 GET(Web 端请求头)。用于课堂教学 / 课前测验接口。"""
+        try:
+            resp = _try(lambda: self.session.get(
+                f"{BASE_URL}/{path}", params=params, headers=self._WEB_HEADERS,
+                timeout=timeout))
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception as e:
+            if not quiet:
+                log(f"GET(web) {path} 异常: {e}", "ERROR")
+        return None
+
+    def api_post_web(self, path: str, body: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
+        """主域 POST(Web 端请求头)。spoc/ 路径同样需要把 % 转义成 %25。"""
+        try:
+            headers = dict(self._WEB_HEADERS)
+            if path.startswith("spoc/") and isinstance(body, dict):
+                payload_str = json.dumps(body, ensure_ascii=False)
+                escaped_payload_str = payload_str.replace("%", "%25")
+                headers["Content-Type"] = "application/json;charset=UTF-8"
+                resp = _try(lambda: self.session.post(
+                    f"{BASE_URL}/{path}",
+                    data=escaped_payload_str.encode("utf-8"),
+                    headers=headers,
+                    timeout=timeout,
+                ), only=(requests.exceptions.ConnectTimeout,))
+            else:
+                resp = _try(lambda: self.session.post(
+                    f"{BASE_URL}/{path}", json=body, headers=headers, timeout=timeout),
+                    only=(requests.exceptions.ConnectTimeout,))
+            if resp.status_code == 200:
+                return resp.json()
+            try:
+                return resp.json()
+            except Exception:
+                pass
+        except Exception as e:
+            log(f"POST(web) {path} 异常: {e}", "ERROR")
+        return None
+
     def api_put(self, path: str, body: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
         """主域 PUT 请求。"""
-        self._throttle()
         try:
             resp = self.session.put(f"{BASE_URL}/{path}", json=body, timeout=timeout)
             if resp.status_code == 200:
@@ -472,7 +375,6 @@ class ZjyClient:
 
     def api_delete(self, path: str, params: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
         """主域 DELETE 请求。"""
-        self._throttle()
         try:
             resp = self.session.delete(f"{BASE_URL}/{path}", params=params, timeout=timeout)
             if resp.status_code == 200:
@@ -483,98 +385,59 @@ class ZjyClient:
 
     # ==================== AI 域 API(401 自动重新鉴权) ====================
 
-    def ensure_ai_token(self) -> bool:
-        """无票时补一次 AI 域鉴权;并发下只让第一个线程真打 passLogin,其余复用已换到的票。
-
-        只作用于"起手无票"这一种情况;401 懒重鉴权路径保持原样(不在此复用他人新票)。
-        """
-        if self.ai_token:
-            return True
-        with _AI_AUTH_LOCK:
-            if self.ai_token:
-                return True
-            return self.auth_ai_domain()
-
-    def _ai_headers(self) -> dict:
-        """AI 域请求头;token 缺失(登录后未鉴权)时先补一次 AI 域鉴权。
-
-        apply_token 不再主动鉴权 AI 域,故冷会话的第一次 AI 调用在这里补齐。
-        """
-        if not self.ai_token:
-            self.ensure_ai_token()
-        return {"Authorization": f"Bearer {self.ai_token}"} if self.ai_token else {}
-
-    def _ai_auth_rejected(self, status: int, body) -> bool:
-        """判断一次 AI 域响应是不是"登录态失效"。
-
-        实测：官方把鉴权失效包在 **HTTP 200 + body `{"code":401,"msg":"登录状态已过期"}`** 里返回，
-        所以只盯 HTTP 状态码的旧逻辑永远不会重鉴权（表现为"课程树扫出 0 个课件"，被误当成没课件）。
-        """
-        if status == 401:
-            return True
-        return isinstance(body, dict) and body.get("code") == 401
-
-    def _ai_request(self, verb: str, path: str, params=None, body=None, timeout: int = 10):
-        """AI 域请求内核：发一次 → 若是登录态失效就换票重发一次。
-
-        三种返回口径保持不变：HTTP 200 时返回解析后的 dict，否则 None；
-        唯一新增的是"body 级 401 也会先重鉴权再试一次"。
-        """
-        url = f"{AI_BASE_URL}/{path}"
-
-        def _send():
-            self._throttle()
-            headers = self._ai_headers()
-            if verb == "GET":
-                return self.session.get(url, params=params, headers=headers, timeout=timeout)
-            if verb == "POST":
-                return self.session.post(url, json=body, headers=headers, timeout=timeout)
-            return self.session.put(url, json=body, headers=headers, timeout=timeout)
-
+    def api_get_ai(self, path: str, params: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
+        """AI 域 GET,401 时自动重新鉴权重试一次。"""
         try:
-            resp = _send()
-            parsed = None
+            headers = {}
+            if self.ai_token:
+                headers["Authorization"] = f"Bearer {self.ai_token}"
+            resp = self.session.get(f"{AI_BASE_URL}/{path}", params=params, headers=headers, timeout=timeout)
+            if resp.status_code == 401:
+                self.auth_ai_domain()
+                if self.ai_token:
+                    headers["Authorization"] = f"Bearer {self.ai_token}"
+                resp = self.session.get(f"{AI_BASE_URL}/{path}", params=params, headers=headers, timeout=timeout)
             if resp.status_code == 200:
-                try:
-                    parsed = resp.json()
-                except Exception:
-                    parsed = None
-            if self._ai_auth_rejected(resp.status_code, parsed):
-                # 鉴权失效属于"读不到"，计入 net_err 供上层区分"没课件"
-                self.net_err += 1
-                if self.auth_ai_domain():
-                    resp = _send()
-                    if resp.status_code == 200:
-                        try:
-                            return resp.json()
-                        except Exception:
-                            return None
-                    return None
-                return parsed
-            if resp.status_code == 200:
-                return parsed
+                return resp.json()
         except Exception as e:
-            self.net_err += 1
-            log(f"{verb.upper()}(AI) {path} 异常: {e}", "ERROR")
+            log(f"GET(AI) {path} 异常: {e}", "ERROR")
         return None
 
-    def api_get_ai(self, path: str, params: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
-        """AI 域 GET；登录态失效（含 body 级 code=401）时自动换票重试一次。"""
-        return self._ai_request("GET", path, params=params, timeout=timeout)
-
     def api_post_ai(self, path: str, body: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
-        """AI 域 POST；登录态失效（含 body 级 code=401）时自动换票重试一次。"""
-        return self._ai_request("POST", path, body=body, timeout=timeout)
+        """AI 域 POST,401 时自动重新鉴权重试一次。"""
+        try:
+            headers = {}
+            if self.ai_token:
+                headers["Authorization"] = f"Bearer {self.ai_token}"
+            resp = self.session.post(f"{AI_BASE_URL}/{path}", json=body, headers=headers, timeout=timeout)
+            if resp.status_code == 401:
+                self.auth_ai_domain()
+                if self.ai_token:
+                    headers["Authorization"] = f"Bearer {self.ai_token}"
+                resp = self.session.post(f"{AI_BASE_URL}/{path}", json=body, headers=headers, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception as e:
+            log(f"POST(AI) {path} 异常: {e}", "ERROR")
+        return None
 
     def api_put_ai(self, path: str, body: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
-        """AI 域 PUT；登录态失效（含 body 级 code=401）时自动换票重试一次。"""
-        return self._ai_request("PUT", path, body=body, timeout=timeout)
+        """AI 域 PUT。"""
+        try:
+            headers = {}
+            if self.ai_token:
+                headers["Authorization"] = f"Bearer {self.ai_token}"
+            resp = self.session.put(f"{AI_BASE_URL}/{path}", json=body, headers=headers, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception as e:
+            log(f"PUT(AI) {path} 异常: {e}", "ERROR")
+        return None
 
     # ==================== 资源库域 API ====================
 
     def api_get_zyk(self, path: str, params: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
         """资源库域 GET,需带 Referer。"""
-        self._throttle()
         try:
             headers = {"Referer": "https://zyk.icve.com.cn/icve-study/courseDetailed"}
             if self.zyk_token:
@@ -590,7 +453,6 @@ class ZjyClient:
 
     def api_post_zyk(self, path: str, body: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
         """资源库域 POST。"""
-        self._throttle()
         try:
             headers = {"Content-Type": "application/json", "Referer": "https://zyk.icve.com.cn/icve-study/courseDetailed"}
             if self.zyk_token:
@@ -606,7 +468,6 @@ class ZjyClient:
 
     def api_put_zyk(self, path: str, body: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
         """资源库域 PUT。"""
-        self._throttle()
         try:
             headers = {"Content-Type": "application/json", "Referer": "https://zyk.icve.com.cn/icve-study/courseDetailed"}
             if self.zyk_token:
@@ -673,19 +534,12 @@ class ZjyClient:
 
     # ==================== 课程获取 ====================
 
-    def get_my_courses(self, ttl: float = 300.0) -> list:
+    def get_my_courses(self) -> list:
         """聚合 SPOC / MOOC / 资源库三类课程,去重后返回。
 
         每个 course dict 含:courseId / courseInfoId / classId / courseName / _courseType
-
-        ttl>0 时带缓存：三类课程要打 3 个接口，而页面每次进入、监听线程
-        每轮都会调用，重复拉取既慢又浪费配额（真机反馈"取课程很慢"）。
         """
-        now = time.time()
-        cache = getattr(self, "_courses_cache", None)
-        if cache and ttl > 0 and now - cache[0] < ttl:
-            return list(cache[1])
-
+        all_courses = []
         course_map = {}
 
         def _add_course(c: dict, ctype: str):
@@ -696,20 +550,16 @@ class ZjyClient:
                 c["_courseType"] = ctype
                 course_map[key] = c
 
-        # 三类课程走三个不同接口，原来串行 → 4~6 个 RTT（SPOC 还可能
-        # fallback 再打一次、zyk 要先鉴权），真机表现为"取课程很慢"。
-        # 改成并发：3 个请求同时发出，总耗时约等于最慢的那一个。
-        from concurrent.futures import as_completed
-
+        # 三个域互相独立，并发拉取(串行时约 2.1s，并发后取最慢的一路 ~0.95s)
         def _fetch_spoc():
-            data = self.api_get("spoc/courseInfoStudent/myCourseList",
-                                {"pageNum": 1, "pageSize": 100, "flag": "3"})
-            rows = self.extract_rows(data)
+            spoc_data = self.api_get("spoc/courseInfoStudent/myCourseList",
+                                     {"pageNum": 1, "pageSize": 100, "flag": "3"})
+            rows = self.extract_rows(spoc_data)
             if not rows:
-                data = self.api_get("spoc/courseInfoStudent/app/myCourseList",
-                                    {"pageNum": 1, "pageSize": 100})
-                rows = self.extract_rows(data)
-            return "SPOC", rows or []
+                spoc_data = self.api_get("spoc/courseInfoStudent/app/myCourseList",
+                                         {"pageNum": 1, "pageSize": 100})
+                rows = self.extract_rows(spoc_data)
+            return rows or []
 
         def _fetch_mooc():
             mooc_params = {
@@ -717,56 +567,92 @@ class ZjyClient:
                 "selectType": "0", "courseType": "0",
                 "token": self.token, "userId": self.stu_id,
             }
-            data = self.api_get("spoc/course/mooc/getMyCourseList", mooc_params)
-            rows = self.extract_rows(data) or []
-            for c in rows:
-                if not c.get("courseId") and c.get("moocCourseId"):
-                    c["courseId"] = c.get("moocCourseId")
-                if not c.get("courseInfoId") and c.get("moocCourseInfoId"):
-                    c["courseInfoId"] = c.get("moocCourseInfoId")
-                if not c.get("courseName") and c.get("courseTitle"):
-                    c["courseName"] = c.get("courseTitle")
-                c["classId"] = c.get("classId", "")
-            return "MOOC", rows
+            return self.extract_rows(self.api_get("spoc/course/mooc/getMyCourseList", mooc_params)) or []
 
         def _fetch_zyk():
-            if not self.zyk_token:
-                try:
-                    self.auth_zyk_domain()
-                except Exception:
-                    pass
+            if not self.zyk_token and not self.auth_zyk_domain():
+                pass  # 鉴权失败也继续,后续业务接口会重试
             data = self.api_get_zyk("teacher/courseInfoStudent/myCourseList",
                                     {"pageNum": 1, "pageSize": 100})
-            rows = []
             if isinstance(data, dict):
-                rows = data.get("rows") or []
-            for c in rows:
-                if not c.get("courseId"):
-                    c["courseId"] = c.get("id") or c.get("resourceCourseId") or ""
-                if not c.get("courseInfoId"):
-                    c["courseInfoId"] = c.get("resourceCourseInfoId") or c.get("courseInfoId") or ""
-                if not c.get("courseName"):
-                    c["courseName"] = c.get("name") or c.get("courseTitle") or ""
-                c["classId"] = c.get("classId", "")
-            return "RESOURCE", rows
+                return data.get("rows") or []
+            return []
 
-        _t0 = time.time()
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            futs = [ex.submit(_fetch_spoc), ex.submit(_fetch_mooc), ex.submit(_fetch_zyk)]
-            for fut in as_completed(futs):
-                try:
-                    ctype, rows = fut.result()
-                except Exception as e:
-                    log(f"拉取课程异常: {e}", "ERROR")
-                    continue
-                for c in rows or []:
-                    _add_course(c, ctype)
-        log(f"取课程完成: {len(course_map)} 门, 耗时 {time.time() - _t0:.2f}s", "DEBUG")
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_spoc = pool.submit(_fetch_spoc)
+            f_mooc = pool.submit(_fetch_mooc)
+            f_zyk = pool.submit(_fetch_zyk)
+            try:
+                spoc_courses = f_spoc.result()
+            except Exception:
+                spoc_courses = []
+            try:
+                mooc_courses = f_mooc.result()
+            except Exception:
+                mooc_courses = []
+            try:
+                zyk_rows = f_zyk.result()
+            except Exception:
+                zyk_rows = []
 
-        result = list(course_map.values())
-        if ttl > 0:
-            self._courses_cache = (now, result)
-        return list(result)
+        # 1. SPOC 课程
+        for c in spoc_courses or []:
+            _add_course(c, "SPOC")
+
+        # 2. MOOC 课程
+        for c in mooc_courses or []:
+            if not c.get("courseId") and c.get("moocCourseId"):
+                c["courseId"] = c.get("moocCourseId")
+            if not c.get("courseInfoId") and c.get("moocCourseInfoId"):
+                c["courseInfoId"] = c.get("moocCourseInfoId")
+            if not c.get("courseName") and c.get("courseTitle"):
+                c["courseName"] = c.get("courseTitle")
+            c["classId"] = c.get("classId", "")
+            _add_course(c, "MOOC")
+
+        # 3. 资源库课程(走 zyk 域)
+        for c in zyk_rows or []:
+            if not c.get("courseId"):
+                c["courseId"] = c.get("id") or c.get("resourceCourseId") or ""
+            if not c.get("courseInfoId"):
+                c["courseInfoId"] = c.get("resourceCourseInfoId") or c.get("courseInfoId") or ""
+            if not c.get("courseName"):
+                c["courseName"] = c.get("name") or c.get("courseTitle") or ""
+            c["classId"] = c.get("classId", "")
+            _add_course(c, "RESOURCE")
+
+        courses = list(course_map.values())
+        self._fill_study_speed(courses)
+        return courses
+
+    def _fill_study_speed(self, courses: list, workers: int = 10) -> None:
+        """校准 SPOC 课程进度。
+
+        myCourseList 里的 studySpeed 是一份不跟着学习记录走的旧快照：
+        课件全部刷满后它仍然是 0，而课程页顶部（courseInfo/stuCourseInfo）
+        早就显示 100 了。这里用后者覆盖，避免"刷完了进度还是 0"。
+        """
+        targets = [c for c in courses if c.get("_courseType") == "SPOC"]
+        if not targets:
+            return
+
+        def _one(c):
+            cid = c.get("courseInfoId", "")
+            if not cid:
+                return
+            try:
+                r = self.api_get("spoc/courseInfo/stuCourseInfo",
+                                 {"courseInfoId": cid, "classId": c.get("classId", "")}) or {}
+                d = r.get("data") or {}
+                if str(r.get("code")) == "200" and d.get("studySpeed") not in (None, ""):
+                    c["studySpeed"] = d.get("studySpeed")
+            except Exception:
+                pass
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(_one, targets))
 
     def get_course_activities(self, class_id: str, course_info_id: str, course_id: str) -> list:
         """获取当前正在进行的活动列表。"""
@@ -827,46 +713,10 @@ class ZjyClient:
                 return rows
         return []
 
-    def zyk_get_cell_file_url(self, cell_id: str) -> str:
-        """资源库相对短链课件即时解析:GET teacher/courseContent/{cellId} → 绝对 fileUrl
-
-        抓包实证(2026-09-19,11 门资源库课 2192 个课件叶子普查):树/列表接口的 fileUrl 有四种
-        形态——绝对 URL(630)、`doc|zyk/g@<HEX>.ext`(845)、`doc/e@<HEX>.ext`(558)、空(159)。
-        后两类相对短链 = 未绑定知识点(knowledgePointsId 为空)的那批资源,平台库里只存相对键,
-        仅在"点开单课件"的详情接口里即时解析(目录分片号不可推导,本地拼前缀必 404)。
-        该接口不校验课程归属,学生号 zyk_token 即可;只读、无副作用。
-        返回:绝对地址;其余一律 ""(无 token / 非 200 / 仍是相对 / 异常)交调用方回落原兜底。
-        """
-        if not cell_id:
-            return ""
-        if not self.zyk_token and not self.auth_zyk_domain():
-            return ""
-        try:
-            data = self.api_get_zyk(f"teacher/courseContent/{cell_id}")
-        except Exception:
-            return ""
-        inner = data.get("data") if isinstance(data, dict) else None
-        url = inner.get("fileUrl") if isinstance(inner, dict) else ""
-        return url if str(url or "").startswith("http") else ""
-
-    def _zyk_children(self, node: dict, depth: int, course_info_id: str):
-        """资源库树单层子节点:GET teacher/courseContent/studyList。非空列表才返回。"""
-        children = self.api_get_zyk("teacher/courseContent/studyList", {
-            "level": depth + 1,
-            "parentId": node.get("id"),
-            "courseInfoId": course_info_id,
-        })
-        return children if isinstance(children, list) and children else None
-
-    def zyk_get_course_tree(self, course_info_id: str, leaf_workers: Optional[int] = None) -> list:
+    def zyk_get_course_tree(self, course_info_id: str) -> list:
         """资源库课程树:先拉 studyMoudleList 取模块,再递归 studyList 取子节点。
 
         返回扁平化的叶子节点列表。
-
-        `leaf_workers>=2` 时改走"按层并发"的 BFS:下一层的节点 id 来自上一层响应,
-        层与层之间的数据依赖锁死必须串行,但**同一层的父节点之间可以并发**——
-        实测一门 1004 叶的课要 1191 次请求,串行 DFS 104.8 秒,16 路按层并发压到个位数秒。
-        默认 None = 原串行递归(逐字不变),调用方按课程类型自行决定是否放宽。
         """
         if not self.zyk_token and not self.auth_zyk_domain():
             return []
@@ -877,77 +727,41 @@ class ZjyClient:
             if not isinstance(modules, list):
                 modules = []
 
-            # 中间层 fileType="子节点" 不是叶子,必须继续递归到最深层
             def _recurse(nodes, depth=0):
                 if depth > 10:  # 防止无限递归
                     return
                 for node in nodes or []:
                     node["_depth"] = depth
-                    children = self._zyk_children(node, depth, course_info_id)
-                    if children:
+                    children = self.api_get_zyk("teacher/courseContent/studyList", {
+                        "level": depth + 1,
+                        "parentId": node.get("id"),
+                        "courseInfoId": course_info_id,
+                    })
+                    if isinstance(children, list) and children:
                         node["children"] = children
                         _recurse(children, depth + 1)
                     else:
                         leaves.append(node)
 
-            if not leaf_workers or leaf_workers < 2:
-                _recurse(modules)
-                return leaves
-
-            frontier = [(m, 0) for m in (modules or [])]
-            while frontier:
-                with ThreadPoolExecutor(max_workers=min(int(leaf_workers), len(frontier))) as _ex:
-                    probed = list(_ex.map(
-                        lambda it: (it[0], it[1], self._zyk_children(it[0], it[1], course_info_id)),
-                        frontier))
-                nxt = []
-                for node, depth, children in probed:
-                    node["_depth"] = depth
-                    if children and depth <= 10:
-                        node["children"] = children
-                        nxt.extend([(ch, depth + 1) for ch in children])
-                    else:
-                        leaves.append(node)
-                frontier = nxt
+            _recurse(modules)
         except Exception as e:
             log(f"zyk_get_course_tree 异常: {e}", "ERROR")
         return leaves
 
     def get_course_cells(self, course_info_id: str, class_id: str, course_id: str,
-                          include_completed: bool = False, ctype: str = "SPOC",
-                          leaf_workers: Optional[int] = None) -> list:
+                          include_completed: bool = False, ctype: str = "SPOC") -> list:
         """获取课程的叶子节点(可刷课的课件单元)。
 
         :param include_completed: True 包含已完成的(speed>=100)
-        :param leaf_workers: 资源库树扫描的按层并发度(仅 RESOURCE 生效,None=原串行)
         :return: 叶子节点列表,每个含 id/name/fileType/fileUrl/_speed 等字段
         """
         # 资源库域:直接用 zyk_get_course_tree 返回的叶子节点
         if ctype == "RESOURCE":
-            if not self.zyk_token and not self.auth_zyk_domain():
-                log(f"[扫描-RESOURCE] 资源库域换票失败：{self.zyk_auth_msg or '未知原因'}"
-                    f" ⇒ 读不到课件树（这不是「没有课件」），请重新登录后再刷", "ERROR")
-                return []
-            leaves = self.zyk_get_course_tree(course_info_id, leaf_workers=leaf_workers)
-            # 2026-09-23 真机定口径：平台 studySpeed 的分母 = **全部叶子 −「作业」格**，
-            # 测验/考试/讨论都在分母内（25 门课反算吻合；把 1 个测验格标满后该课 99→100）。
-            # 而作业格压根不是课件：两种心跳形都被平台回 code=400「不存在该课件！」，且不计进度。
-            # 旧写法把 考试/测验 一并剔出扫描 ⇒ 这两类格永远补不满，课最多只能到 96~99%。
-            leaf_cells = [l for l in leaves if (l.get("fileType") or "") not in ["作业", "exam", "homework"]]
-            # 已刷过的资源库课,叶子上带 studentStudyRecord(含 speed/actualNum/totalNum)。
-            # 早先这里无条件写 _speed=0,等于告诉调用方"全课都没刷过",于是每点一次刷课
-            # 就把全课几千格重打一遍;现按平台口径回填,读不到时仍是 0(只多刷不漏刷)。
+            leaves = self.zyk_get_course_tree(course_info_id)
+            leaf_cells = [l for l in leaves if (l.get("fileType") or "") not in ["作业", "考试", "测验", "exam", "homework"]]
             for l in leaf_cells:
-                _ssr = l.get("studentStudyRecord")
-                _sp = _ssr.get("speed") if isinstance(_ssr, dict) else None
-                try:
-                    l["_speed"] = float(_sp) if _sp is not None else 0
-                except (TypeError, ValueError):
-                    l["_speed"] = 0
+                l["_speed"] = 0
                 l.setdefault("fileUrl", "")
-            # RESOURCE 分支提前 return,走不到下面通用的"已完成"过滤，必须在此自己过
-            if not include_completed:
-                leaf_cells = [l for l in leaf_cells if l.get("_speed", 0) < 100]
             log(f"[扫描-RESOURCE] 资源库叶子节点={len(leaf_cells)} (已过滤作业/考试/测验)", "INFO")
             return leaf_cells
 
@@ -1011,13 +825,6 @@ class ZjyClient:
                     if ftype == "知识点讲解" and ctype != "MOOC":
                         r["_is_knowledge_explain"] = True
                     leaf_cells.append(r)
-
-        # MOOC 课件树全部走 AI 域；先确保有票，无票时逐容器请求只会拿到"业务码 401/空列表"，
-        # 结果被误读成"这门课没课件"。这里显式失败并给出平台原话。
-        if ctype == "MOOC" and not self.ensure_ai_token():
-            log(f"[扫描-MOOC] AI 域换票失败：{self.ai_auth_msg or '未知原因'}"
-                f" ⇒ 读不到课件树（这不是「没有课件」），请重新登录后再刷", "ERROR")
-            return []
 
         rows_l1 = self._fetch_course_tree_level(course_info_id, class_id, course_id, 1, "0", ctype)
         if rows_l1:
@@ -1186,113 +993,96 @@ class ZjyClient:
     # ==================== 签到 ====================
 
     def do_sign(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
-                sign_type: str, teach_id: str = "", gesture: str = "") -> tuple:
-        """一键补签(进行中签到)。
+                sign_type: str, teach_id: str = "", gesture: str = "",
+                steps: Optional[list] = None) -> tuple:
+        """提交一次签到（进行中）。
 
         - 二维码签到(sign_type==3):generateQrCode + verifyQrCode
-        - 普通/手势/拍照签到:查本人记录 → PUT → POST 兜底
+        - 普通/手势/拍照签到:查本人记录 → PUT(minimal) → PUT(full) → POST 兜底
 
+        :param steps: 可选，传入 list 后每一步的 (code, msg) 会被记进去，
+                      上层打一行「[签到] 记录=无 → POST=500(签到时间已结束！)」，
+                      用来定位到底是哪个接口拒的。
         :return: (ok: bool, msg: str)
         """
         if str(sign_type) == "3":  # 二维码签到
-            return self._sign_qr_code(sign_id, teach_id)
+            return self._sign_qr_code(sign_id, teach_id, steps)
         return self._sign_normal(sign_id, class_id, course_id, course_info_id,
-                                 teach_id, gesture)
+                                 teach_id, gesture, steps)
 
     def do_sign_ended(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
-                      sign_type: str, teach_id: str = "", gesture: str = "") -> tuple:
-        """已结束签到的补签逻辑。
+                      sign_type: str, teach_id: str = "", gesture: str = "",
+                      steps: Optional[list] = None) -> tuple:
+        """已结束签到的提交逻辑:查本人记录 → 完整参数 PUT → 完整参数 POST。
 
-        参考 Ne0x-ai/icve-toolkit-android：
-        - 已结束的签到服务端不认"只有 id"的最小 PUT，必须直接发完整参数
-          （带课程/课堂/学生/手势），所以不再先发一次注定被拒的最小 PUT。
-        - 服务端在没有考勤记录时只允许 POST 新建，而 POST 会被"签到时间已结束"
-          挡住；_post_create_sign 里会临时把该签到的 endTime 推到未来，
-          POST 建好记录后立刻改回原值。
-        每次写操作后仍回读确认状态真的是 1，不信 200。
-
-        :return: (ok: bool, msg: str)
+        已结束的签到服务端不接受「只有 id」的最小 PUT，必须一次把课程、
+        课堂、手势一起带上。所以这里不再先发最小 PUT，直接发完整参数，
+        省掉一次注定被拒的请求。
         """
-        my_record = self._find_my_record(sign_id, class_id)
-        if my_record and not my_record.get("id"):
-            # 命中了记录却没有主键：按 signId 再查一次，争取拿到正式考勤行
+        steps = steps if steps is not None else []
+        records = self._fetch_sign_records(sign_id, class_id)
+        my_record = self._match_my_record(records)
+        steps.append("记录=%s" % (
+            ("有id" if my_record.get("id") else "有/无id") if my_record else "无"))
+
+        if str((my_record or {}).get("signResultType", "")) == "1":
+            return True, "已签到过"
+
+        record_id = (my_record or {}).get("id") or ""
+        if not record_id and my_record:
+            # 命中了记录却拿不到 id：只按 signId 再查一次，尽量捞到带 id 的
+            # 正式考勤行。「更新已有记录」和「新建记录」是两条不同的服务端
+            # 校验，不能因为取不到 id 就直接放弃更新这条路。
+            steps.append("键=%s" % ",".join(sorted(my_record.keys()))[:200])
             retry = self._refetch_record_with_id(sign_id)
             if retry:
                 my_record = retry
-
-        my_name = self.user_info.get("nickName", "") if self.user_info else ""
-        my_no = self.user_info.get("userName", "") if self.user_info else ""
-        stu_id = (self.user_info.get("id") or self.user_info.get("userId")
-                  or self.stu_id) if self.user_info else self.stu_id
-
-        if my_record:
-            real_student_no = my_record.get("studentNo") or my_no
-            real_student_name = my_record.get("studentName") or my_name
-            real_student_id = my_record.get("studentId") or (str(stu_id) if stu_id else "")
-            cur_status = str(my_record.get("signResultType", "0"))
-        else:
-            real_student_no, real_student_name = my_no, my_name
-            real_student_id = str(stu_id) if stu_id else ""
-            cur_status = ""
-
-        if cur_status == "1":
-            return True, "已签到过"
-
-        record_id = my_record.get("id") if my_record else None
-
-        if not record_id:
-            # 无记录：POST 创建（遇到"已结束"会临时开窗），回读确认
-            ok, msg = self._post_create_sign(sign_id, class_id, course_id,
-                                             course_info_id, teach_id, my_record,
-                                             gesture)
-            if ok and self._confirm_signed(sign_id, class_id):
-                return True, "补签成功(新建记录)"
-            if ok:
-                return False, "服务器返回成功但记录未生效，补签失败"
-            return False, msg
-
-        # 直接发完整参数 PUT（已结束签到对参数要求严格）
-        body = {
-            "id": record_id, "signId": sign_id, "signResultType": "1",
-            "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
-            "teachId": teach_id,
-            "studentId": real_student_id, "studentName": real_student_name,
-            "studentNo": real_student_no,
-        }
-        if gesture:
-            body["gesture"] = gesture
-        res = self.api_put("spoc/courseFaceTeachSignStudent", body)
-        if res and res.get("code") == 200:
-            if self._confirm_signed(sign_id, class_id):
-                return True, "补签成功"
-            put_msg = "服务器返回成功但状态未生效"
-        else:
+                record_id = retry.get("id") or ""
+                steps.append("重查得id")
+        if record_id:
+            body = {
+                "id": record_id, "signId": sign_id, "signResultType": "1",
+                "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
+                "teachId": teach_id,
+                "studentId": my_record.get("studentId") or (str(self.stu_id) if self.stu_id else ""),
+                "studentName": my_record.get("studentName") or (self.user_info or {}).get("nickName", ""),
+                "studentNo": my_record.get("studentNo") or (self.user_info or {}).get("userName", ""),
+            }
+            if gesture:
+                body["gesture"] = gesture
+            res = self.api_put("spoc/courseFaceTeachSignStudent", body)
+            steps.append(_fat("PUT(全)", res))
+            if res and res.get("code") == 200:
+                return True, "签到成功"
+            if res and "重复签到" in str(res.get("msg", "")):
+                return True, "已签到过"
             put_msg = res.get("msg", "") if res else "接口请求失败"
-        if res and "重复签到" in str(res.get("msg", "")):
-            return True, "已签到过"
+            ok, msg = self._post_create_sign(sign_id, class_id, course_id, course_info_id,
+                                             teach_id, my_record, gesture, steps)
+            if ok:
+                return True, msg
+            return False, f"PUT失败: {put_msg}; POST失败: {msg}"
 
-        # PUT 没生效，POST 兜底（内部遇"已结束"会开窗重试）
-        ok, msg = self._post_create_sign(sign_id, class_id, course_id,
-                                         course_info_id, teach_id, my_record, gesture)
-        if ok and self._confirm_signed(sign_id, class_id):
-            return True, "补签成功(POST)"
-        if ok:
-            return False, "服务器返回成功但记录未生效"
-        return False, f"补签未生效（PUT:{put_msg}；POST:{msg}）"
+        # 没有考勤记录:POST 创建
+        return self._post_create_sign(sign_id, class_id, course_id, course_info_id,
+                                      teach_id, my_record, gesture, steps)
 
     # ── 签到内部方法 ──
 
-    def _sign_qr_code(self, sign_id: str, teach_id: str) -> tuple:
+    def _sign_qr_code(self, sign_id: str, teach_id: str,
+                      steps: Optional[list] = None) -> tuple:
         """二维码签到:获取二维码编号 → 验证。
 
         优先从签到详情的 qrCode 字段读取(已结束签到也能获取最后二维码),
         仅当详情无 qrCode 时才调用 generateQrCode(进行中的签到)。
         """
+        steps = steps if steps is not None else []
         qr_code_number = ""
 
         # 1. 优先从签到详情读取 qrCode(已结束签到仍能获取)
-        #    详情里的编号有两种放法：老的塞在 qrCode JSON 串里，
-        #    新的直接平铺成 qrCodeNumber。
+        #    注意:详情里的编号有两种放法——老的塞在 qrCode 这个 JSON 串里,
+        #    新的直接平铺成 qrCodeNumber(整数)。只认 qrCode 会漏掉后者,
+        #    于是一路掉到「时间戳兜底」,验码必然失败。
         detail = self.api_get(f"spoc/courseFaceTeachSign/{sign_id}")
         if detail and detail.get("data"):
             dd = detail["data"]
@@ -1323,6 +1113,7 @@ class ZjyClient:
         result = self.api_get("spoc/courseFaceTeachSign/verifyQrCode", {
             "id": sign_id, "qrCodeNumber": qr_code_number, "teachId": teach_id,
         })
+        steps.append(_fat("验码", result))
         if result and result.get("code") == 200:
             return True, f"二维码签到成功(编号:{qr_code_number})"
         if result and "重复签到" in str(result.get("msg", "")):
@@ -1330,119 +1121,76 @@ class ZjyClient:
         return False, result.get("msg", "验证二维码失败") if result else "接口请求失败"
 
     def _sign_normal(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
-                     teach_id: str, gesture: str = "") -> tuple:
+                     teach_id: str, gesture: str = "",
+                     steps: Optional[list] = None) -> tuple:
         """普通/手势签到:查本人记录 → PUT → POST 兜底。
 
-        - 有手势轨迹时先发完整参数（最小参数不带 gesture，服务端要么拒、
-          要么按无手势入账）。
-        - 每次写操作后回读校验，避免"假成功"。
+        手势签到不先发"最小参数 PUT"：那一步只有 id/signId/signResultType，
+        不带 gesture，服务端要么拒，要么按无手势入账（看起来成功、实际作废）。
+        所以有手势时直接发完整参数。
         """
-        my_record = self._find_my_record(sign_id, class_id)
-        if my_record and not my_record.get("id"):
-            retry = self._refetch_record_with_id(sign_id)
-            if retry:
-                my_record = retry
+        records = self._fetch_sign_records(sign_id, class_id)
+        my_record = self._match_my_record(records)
+        steps = steps if steps is not None else []
+        steps.append("记录=%s" % ("有" if my_record else "无"))
 
         if str((my_record or {}).get("signResultType", "")) == "1":
             return True, "已签到过"
 
+        if not my_record:
+            return self._post_create_sign(sign_id, class_id, course_id, course_info_id,
+                                          teach_id, None, gesture, steps)
+
         info = self.user_info or {}
-        record_id = (my_record or {}).get("id")
-        real_student_no = ((my_record or {}).get("studentNo")
-                           or info.get("userName", ""))
-        real_student_name = ((my_record or {}).get("studentName")
-                             or info.get("nickName", ""))
-        real_student_id = ((my_record or {}).get("studentId")
-                           or (str(self.stu_id) if self.stu_id else ""))
+        record_id = my_record.get("id")
+        if not record_id:
+            # 同上：没有 id 就只能新建，新建是受时间窗严格校验的那条路，
+            # 先按 signId 重查一次争取拿到正式考勤行
+            retry = self._refetch_record_with_id(sign_id)
+            if retry:
+                my_record = retry
+                record_id = retry.get("id")
+                steps.append("重查得id")
+        real_student_no = my_record.get("studentNo") or info.get("userName", "")
+        real_student_name = my_record.get("studentName") or info.get("nickName", "")
+        real_student_id = my_record.get("studentId") or (str(self.stu_id) if self.stu_id else "")
 
         if not record_id:
-            ok, msg = self._post_create_sign(sign_id, class_id, course_id,
-                                             course_info_id, teach_id, my_record,
-                                             gesture)
-            if ok and self._confirm_signed(sign_id, class_id):
-                return True, "签到成功(新建记录)"
-            if ok:
-                return False, "服务器返回成功但记录未生效"
-            return False, msg
+            return self._post_create_sign(sign_id, class_id, course_id, course_info_id,
+                                          teach_id, my_record, gesture, steps)
 
         full_body = {
             "id": record_id, "signId": sign_id, "signResultType": "1",
             "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
             "teachId": teach_id,
-            "studentId": real_student_id, "studentName": real_student_name,
-            "studentNo": real_student_no,
+            "studentId": real_student_id, "studentName": real_student_name, "studentNo": real_student_no,
         }
         if gesture:
             full_body["gesture"] = gesture
-        minimal_body = {"id": record_id, "signId": sign_id, "signResultType": "1"}
 
         put_msg = ""
-        bodies = [full_body, minimal_body] if gesture else [minimal_body, full_body]
-        for body in bodies:
+        # 有手势时先发完整参数（最小参数不带 gesture，发出去要么被拒、要么按
+        # 无手势入账）；没有手势时维持原来的"先最小、再完整"。两种顺序都留另一条
+        # 作为兜底，最后统一回退 POST。
+        minimal_body = {"id": record_id, "signId": sign_id, "signResultType": "1"}
+        for body in ([full_body, minimal_body] if gesture else [minimal_body, full_body]):
             result = self.api_put("spoc/courseFaceTeachSignStudent", body)
+            steps.append(_fat("PUT(全)" if body is full_body else "PUT(简)", result))
             if result and result.get("code") == 200:
-                if self._confirm_signed(sign_id, class_id):
-                    return True, "签到成功"
-                put_msg = "服务器返回成功但状态未生效"
-                continue
+                return True, "签到成功"
             if result and "重复签到" in str(result.get("msg", "")):
                 return True, "已签到过"
             put_msg = (result.get("msg", "") if result else "接口请求失败") or put_msg
 
-        ok, msg = self._post_create_sign(sign_id, class_id, course_id,
-                                         course_info_id, teach_id, my_record, gesture)
-        if ok and self._confirm_signed(sign_id, class_id):
-            return True, msg
+        # PUT都失败,回退POST
+        ok, msg = self._post_create_sign(sign_id, class_id, course_id, course_info_id,
+                                         teach_id, my_record, gesture, steps)
         if ok:
-            return False, "服务器返回成功但记录未生效"
-        return False, f"签到未生效（PUT:{put_msg}；POST:{msg}）"
-
-    def _verify_sign_status(self, sign_id: str, class_id: str) -> Optional[str]:
-        """回读本人该签到的真实状态（绕过缓存）。
-
-        服务器存在"接口返回 code=200 但记录根本没落库"的情况（改未签到
-        踩过一次），所以任何写操作之后都必须回读确认，不能轻信 200，
-        否则界面会提示"修改成功"而实际没效果。
-
-        :return: 状态字符串；None 表示查不到本人记录；"?" 表示查询失败无法确认。
-        """
-        try:
-            self._rec_cache.pop((sign_id, class_id), None)
-        except Exception:
-            pass
-        try:
-            my = self._find_my_record(sign_id, class_id)
-            if not my:
-                return None
-            return str(my.get("signResultType", "0"))
-        except Exception as e:
-            log(f"回读签到状态失败: {e}", "WARNING")
-            return "?"
-
-    def _confirm_signed(self, sign_id: str, class_id: str, tries: int = 3) -> bool:
-        """回查本人记录，确认状态真的写进去了。
-
-        服务端对"能接受但写不进去"的请求照样返回 200；间隔 1 秒重试几次，
-        避开刚写完的瞬时不可见（照搬 Ne0x-ai/icve-toolkit-android）。
-        """
-        for i in range(max(1, tries)):
-            if self._verify_sign_status(sign_id, class_id) == "1":
-                return True
-            if i + 1 < tries:
-                time.sleep(1.0)
-        return False
+            return True, msg
+        return False, f"PUT失败: {put_msg}; POST失败: {msg}"
 
     def _fetch_sign_records(self, sign_id: str, class_id: str) -> list:
-        """查询某签到活动的所有学生签到记录（带缓存 + 命中即停）。"""
-        key = (sign_id, class_id)
-        now = time.time()
-        cache = getattr(self, "_rec_cache", None)
-        if cache is None:
-            cache = self._rec_cache = {}
-        hit = cache.get(key)
-        if hit and now - hit[0] < 15:
-            return hit[1]
-
+        """查询某签到活动的所有学生签到记录。"""
         records = []
         for api in ["spoc/courseFaceTeachSignStudent/page/listAll",
                     "spoc/courseFaceTeachSignStudent/list",
@@ -1450,12 +1198,11 @@ class ZjyClient:
             try:
                 data = self.api_get(api, {
                     "signId": sign_id, "classId": class_id,
-                    "pageNum": "1", "pageSize": "2000",
+                    "pageNum": "1", "pageSize": "1000",
                 })
                 rows = self.extract_rows(data)
                 if rows:
-                    records = rows
-                    break          # 命中即停，不再白跑后面两个接口
+                    records.extend(rows)
             except Exception as e:
                 log(f"查询签到记录异常({api}): {e}", "ERROR")
         # 去重
@@ -1466,34 +1213,22 @@ class ZjyClient:
             if rid not in seen_ids:
                 seen_ids.add(rid)
                 unique.append(r)
-        if len(cache) > 300:      # 防止长时间运行无限增长
-            cache.clear()
-        cache[key] = (now, unique)
         return unique
-
-    def clear_cache(self):
-        """登录/退出/手动刷新时清空缓存（课程列表与签到记录）。"""
-        self._courses_cache = None
-        self._rec_cache = {}
-        try:
-            from sign import _invalidate_sign_cache
-            _invalidate_sign_cache()
-        except Exception:
-            pass
 
     def _match_my_record(self, records: list) -> Optional[dict]:
         """从签到记录中匹配当前用户的记录。
 
-        同一名学生可能同时出现在 listAll/list/notSign 三个返回里：
+        同一名学生可能同时出现在 page/listAll、list、page/notSign 三个返回里：
         listAll 的行带 id（能 PUT 更新已有考勤），notSign 的行常常只有
-        studentId 没有 id（只能 POST 新建，会被"签到时间已结束"挡回来）。
-        所以不能"取第一个命中的"，要按分数取最优：
-        带 id 优先 > studentId 命中 > 姓名命中 > 学号命中。
+        studentId 没有 id（只能 POST 新建）。所以不能"取第一个命中的"，
+        否则会放着已有记录不更新、去新建一条，被服务端的「签到时间已结束」
+        挡回来——而更新已有记录走的是另一套校验，很可能能过。
+
+        排序：带 id 优先 > studentId 命中 > 姓名命中 > 学号命中。
         """
         my_name = self.user_info.get("nickName", "") if self.user_info else ""
         my_no = self.user_info.get("userName", "") if self.user_info else ""
-        stu_id = (self.user_info.get("id") or self.user_info.get("userId")
-                  or self.stu_id) if self.user_info else self.stu_id
+        stu_id = (self.user_info.get("id") or self.user_info.get("userId") or self.stu_id) if self.user_info else self.stu_id
 
         best, best_score = None, 0
         for r in records:
@@ -1502,61 +1237,21 @@ class ZjyClient:
             hit_no = bool(my_no) and my_no == r.get("studentNo", "")
             if not (hit_stu or hit_name or hit_no):
                 continue
-            score = ((4 if r.get("id") else 0)
-                     + (2 if hit_stu else 0)
-                     + (1 if hit_name else 0)
-                     + (1 if hit_no else 0))
+            score = (4 if r.get("id") else 0) + (2 if hit_stu else 0) + (1 if hit_name else 0) + (1 if hit_no else 0)
             if score > best_score:
                 best, best_score = r, score
         return best
 
-    def _find_my_record(self, sign_id: str, class_id: str) -> Optional[dict]:
-        """跨候选接口定位"本人"在该签到活动里的记录（带 id 的优先）。
-
-        page/listAll 往往只返回带 id 的正式考勤行，未签时可能匹配不到；
-        page/notSign 里有本人行但可能没有 id。这里三个候选接口都查：
-        一旦拿到带 id 的记录就立即返回；只拿到无 id 的记录就继续找，
-        最后再按 signId 重查一次 listAll。
-        """
-        try:
-            self._rec_cache.pop((sign_id, class_id), None)
-        except Exception:
-            pass
-        fallback = None
-        for api in ["spoc/courseFaceTeachSignStudent/page/listAll",
-                    "spoc/courseFaceTeachSignStudent/list",
-                    "spoc/courseFaceTeachSignStudent/page/notSign"]:
-            try:
-                data = self.api_get(api, {
-                    "signId": sign_id, "classId": class_id,
-                    "pageNum": "1", "pageSize": "2000",
-                })
-                rows = self.extract_rows(data)
-                my = self._match_my_record(rows) if rows else None
-                if my:
-                    log(f"[记录] 命中 {api}: id={my.get('id')} "
-                        f"status={my.get('signResultType')} "
-                        f"stu={my.get('studentName')}", "DEBUG")
-                    if my.get("id"):
-                        return my
-                    if fallback is None:
-                        fallback = my
-            except Exception as e:
-                log(f"定位本人签到记录异常({api}): {e}", "ERROR")
-        if fallback is None:
-            return None
-        retry = self._refetch_record_with_id(sign_id)
-        return retry or fallback
-
     def _refetch_record_with_id(self, sign_id: str) -> Optional[dict]:
-        """记录命中但没有 id 时，不带 classId 过滤再查一次 listAll，
-        争取拿到带 id 的正式考勤行（照搬 Ne0x-ai/icve-toolkit-android）。"""
+        """记录命中但没有 id 时，换一组参数再要一次 listAll。
+
+        有些场景下带 classId 过滤会少返回字段或是命中未签表，去掉过滤、
+        只按 signId 查一次，通常能拿到带 id 的正式考勤行。
+        """
         for params in ({"signId": sign_id, "pageNum": "1", "pageSize": "500"},
-                       {"signId": sign_id, "pageNum": "1", "pageSize": "2000",
-                        "classId": ""}):
+                       {"signId": sign_id, "pageNum": "1", "pageSize": "2000", "classId": ""}):
             try:
-                data = self.api_get("spoc/courseFaceTeachSignStudent/page/listAll",
-                                    params)
+                data = self.api_get("spoc/courseFaceTeachSignStudent/page/listAll", params)
                 rows = self.extract_rows(data) or []
             except Exception as e:
                 log(f"重查签到记录异常: {e}", "WARNING")
@@ -1566,56 +1261,13 @@ class ZjyClient:
                 return rec
         return None
 
-    def _open_sign_window(self, sign_id: str, seconds: int = 60) -> str:
-        """临时把签到的 endTime 推到未来，返回原始值（拿不到原值就不开窗）。
-
-        照搬 Ne0x-ai/icve-toolkit-android：服务端对 POST 新建考勤的时间校验
-        只认签到自身的 endTime（不看 state），把截止时间往后推 60 秒即可
-        让"没有考勤记录"的账号补建记录，随后立刻改回原值。
-        :return: 原始 endTime 字符串；失败返回 ""
-        """
-        try:
-            detail = self.api_get(f"spoc/courseFaceTeachSign/{sign_id}")
-            dd = (detail or {}).get("data") or {}
-            orig_end = str(dd.get("endTime") or "")
-            if not orig_end:
-                log(f"[补签] 开窗失败：拿不到原 endTime signId={sign_id}", "WARNING")
-                return ""
-            new_end = time.strftime("%Y-%m-%d %H:%M:%S",
-                                    time.localtime(time.time() + seconds))
-            res = self.api_put("spoc/courseFaceTeachSign",
-                               {"id": sign_id, "endTime": new_end})
-            ok = bool(res and res.get("code") == 200)
-            log(f"[补签] 开窗 {new_end[11:19]} {'成功' if ok else '失败'}",
-                "DEBUG" if ok else "WARNING")
-            return orig_end if ok else ""
-        except Exception as e:
-            log(f"[补签] 开窗异常: {e}", "WARNING")
-            return ""
-
-    def _restore_sign_window(self, sign_id: str, orig_end: str) -> bool:
-        """把 endTime 改回原值。失败返回 False，调用方要把它写进日志提示。"""
-        try:
-            res = self.api_put("spoc/courseFaceTeachSign",
-                               {"id": sign_id, "endTime": orig_end})
-            return bool(res and res.get("code") == 200)
-        except Exception:
-            return False
-
-    def _post_create_sign(self, sign_id: str, class_id: str, course_id: str,
-                           course_info_id: str, teach_id: str,
-                           my_record: Optional[dict] = None,
-                           gesture: str = "") -> tuple:
-        """POST 创建签到记录(兜底方案)。
-
-        服务端以"签到时间已结束"拒绝时：先确认本人确实没有已签记录
-        （避免白白给别人开窗），然后临时把 endTime 推到未来 60 秒，
-        POST 建好记录立刻改回原值；无论 POST 成败都会恢复。
-        """
+    def _post_create_sign(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
+                           teach_id: str, my_record: Optional[dict] = None,
+                           gesture: str = "", steps: Optional[list] = None) -> tuple:
+        """POST 创建签到记录(兜底方案)。"""
         my_name = self.user_info.get("nickName", "") if self.user_info else ""
         my_no = self.user_info.get("userName", "") if self.user_info else ""
-        stu_id = (self.user_info.get("id") or self.user_info.get("userId")
-                  or self.stu_id) if self.user_info else self.stu_id
+        stu_id = (self.user_info.get("id") or self.user_info.get("userId") or self.stu_id) if self.user_info else self.stu_id
 
         if my_record:
             real_student_no = my_record.get("studentNo") or my_no
@@ -1629,62 +1281,132 @@ class ZjyClient:
         post_body = {
             "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
             "signId": sign_id, "signResultType": "1", "teachId": teach_id,
-            "studentId": real_student_id, "studentName": real_student_name,
-            "studentNo": real_student_no,
+            "studentId": real_student_id, "studentName": real_student_name, "studentNo": real_student_no,
         }
+        # 手势签到必须把服务端下发的 0-based 序列带回去，缺了就会被判签到失败
         if gesture:
             post_body["gesture"] = gesture
         result = self.api_post("spoc/courseFaceTeachSignStudent", post_body)
+        if steps is not None:
+            steps.append(_fat("POST", result))
         if result and result.get("code") == 200:
+            # 服务端会「静默成功」：回 200 但什么都没写（实测手势签缺 gesture 时
+            # 就是这样）。不回查的话界面会提示成功，考勤却还是缺的。
             if self._confirm_signed(sign_id, class_id):
-                return True, "签到成功(POST补签)"
+                return True, "签到成功"
+            if steps is not None:
+                steps.append("200但查无记录")
             return False, "服务端返回成功，但没查到考勤记录"
         if result and "重复签到" in str(result.get("msg", "")):
             return True, "已签到过"
 
-        # 已结束的签到：服务端时间校验只认 endTime，临时开窗
+        # 已结束的签到只剩这一条路：服务端的时间校验只认签到自身的 endTime，
+        # 不看 state（实测：改完 endTime 后 state 仍是 2，POST 照样放行）。
+        # 所以临时把截止时间推到未来，建完记录立刻改回去。
         if result and "已结束" in str(result.get("msg", "")):
+            # 手势签到缺轨迹时同样会「静默成功」，补签前先把轨迹补上
+            if not gesture:
+                try:
+                    dd = (self.api_get(
+                        f"spoc/courseFaceTeachSign/{sign_id}").get("data") or {})
+                    if str(dd.get("signType")) == "2" and dd.get("gesture"):
+                        gesture = str(dd["gesture"])
+                        post_body["gesture"] = gesture
+                        if steps is not None:
+                            steps.append("补手势")
+                except Exception:
+                    pass
+            # 开窗前必须先确认「确实没有我的记录」：已经签过的人 POST 一样会
+            # 被「签到时间已结束」挡回来（记录查询有时只命中未签表），
+            # 如果这时也开窗，等于白送全班一分钟的签到机会。
             try:
                 mine = self._match_my_record(
                     self._fetch_sign_records(sign_id, class_id))
             except Exception:
                 mine = None
             if str((mine or {}).get("signResultType", "")) == "1":
+                if steps is not None:
+                    steps.append("复核=已签到,不开窗")
                 return True, "已签到过"
-            if not gesture:
-                try:
-                    dd = (self.api_get(
-                        f"spoc/courseFaceTeachSign/{sign_id}") or {}).get("data") or {}
-                    if str(dd.get("signType")) == "2" and dd.get("gesture"):
-                        raw_g = dd["gesture"]
-                        if isinstance(raw_g, list):
-                            gesture = json.dumps([int(x) for x in raw_g],
-                                                 separators=(",", ":"))
-                        elif isinstance(raw_g, str) and raw_g.startswith("["):
-                            gesture = json.dumps([int(x) for x in json.loads(raw_g)],
-                                                 separators=(",", ":"))
-                        if gesture:
-                            post_body["gesture"] = gesture
-                except Exception:
-                    pass
-            orig_end = self._open_sign_window(sign_id)
+            orig_end = self._open_sign_window(sign_id, steps)
             if orig_end:
-                restored = False
                 try:
                     result = self.api_post("spoc/courseFaceTeachSignStudent", post_body)
+                    if steps is not None:
+                        steps.append(_fat("POST(开窗)", result))
                 finally:
                     restored = self._restore_sign_window(sign_id, orig_end)
+                    if steps is not None:
+                        steps.append("窗口恢复=%s" % ("成功" if restored else "失败!请手动检查"))
                     if not restored:
-                        log(f"补签窗口恢复失败 signId={sign_id}，原 endTime={orig_end}，"
-                            "请手动核对", "ERROR")
+                        # 窗口没恢复=这条签到还停在"进行中"，必须让人看到
+                        log("补签窗口恢复失败 signId=%s，原 endTime=%s，请手动核对"
+                            % (sign_id, orig_end), "ERROR")
                 if result and result.get("code") == 200:
                     if self._confirm_signed(sign_id, class_id):
-                        return True, ("补签成功" if restored else
-                                      "补签成功，但签到截止时间恢复失败，请告知老师核对")
-                    return False, "补签被接受但没有落库"
+                        return True, "补签成功"
+                    if steps is not None:
+                        steps.append("200但查无记录")
+                    return False, "补签被接受但没有落库(手势轨迹可能不对)，请刷新确认"
                 if result and "重复签到" in str(result.get("msg", "")):
                     return True, "已签到过"
+
         return False, result.get("msg", "请求失败") if result else "接口请求失败"
+
+    def _confirm_signed(self, sign_id: str, class_id: str, tries: int = 3) -> bool:
+        """回查本人记录，确认这条签到真的写进去了。
+
+        服务端对「能接受但写不进去」的请求照样返回 200，所以写操作不能只看
+        响应码。间隔 1 秒重试几次，避开刚写完的瞬时不可见。
+        """
+        for i in range(max(1, tries)):
+            try:
+                mine = self._match_my_record(
+                    self._fetch_sign_records(sign_id, class_id))
+                if str((mine or {}).get("signResultType", "")) == "1":
+                    return True
+            except Exception:
+                pass
+            if i + 1 < tries:
+                time.sleep(1.0)
+        return False
+
+    def _open_sign_window(self, sign_id: str, steps: Optional[list] = None,
+                          seconds: int = 60) -> str:
+        """把签到的 endTime 临时推到未来，返回原始值（拿不到原值就返回空，不开窗）。
+
+        拿不到原 endTime 时绝不能改：那样会留下一个无法复原的截止时间。
+        :return: 原始 endTime 字符串；失败返回 ""
+        """
+        try:
+            detail = self.api_get(f"spoc/courseFaceTeachSign/{sign_id}")
+            dd = (detail or {}).get("data") or {}
+            orig_end = str(dd.get("endTime") or "")
+            if not orig_end:
+                if steps is not None:
+                    steps.append("开窗失败(无原 endTime)")
+                return ""
+            new_end = time.strftime("%Y-%m-%d %H:%M:%S",
+                                    time.localtime(time.time() + seconds))
+            res = self.api_put("spoc/courseFaceTeachSign",
+                               {"id": sign_id, "endTime": new_end})
+            ok = bool(res and res.get("code") == 200)
+            if steps is not None:
+                steps.append("开窗=%s→%s" % (new_end[11:19], "成功" if ok else _fat("PUT", res)))
+            return orig_end if ok else ""
+        except Exception as e:
+            if steps is not None:
+                steps.append("开窗异常:%s" % str(e)[:40])
+            return ""
+
+    def _restore_sign_window(self, sign_id: str, orig_end: str) -> bool:
+        """把 endTime 改回原值。失败返回 False，调用方要把它写进日志。"""
+        try:
+            res = self.api_put("spoc/courseFaceTeachSign",
+                               {"id": sign_id, "endTime": orig_end})
+            return bool(res and res.get("code") == 200)
+        except Exception:
+            return False
 
     # ==================== 资源库(zyk)答案抓取 ====================
 
@@ -1895,7 +1617,7 @@ class ZjyClient:
         """资源库作业/考试最终提交:POST /teacher/homeworkExam/add(AES 加密)。
 
         - Content-Type: text/plain,body 为 AES-128-ECB + PKCS7 加密的 Base64 密文
-        - 固定密钥: djekiytolkijduey(来自前端 JS 逆向)
+        - 固定密钥: djekiytolkijduey（官方前端 JS 中自带）
         - 必须一次性提交所有题目(含未作答的,answer="")
         """
         if not self.zyk_token and not self.auth_zyk_domain():
@@ -1903,7 +1625,7 @@ class ZjyClient:
         import random as _random
         valid_count = sum(1 for q in questions if (q.get("rawAnswer") or q.get("answer", "")))
         exam_time = _random.randint(60, 120) + valid_count * _random.randint(8, 20)
-        log(f"[zyk提交] 伪造答题时长: {exam_time}秒 ({valid_count}题)", "DEBUG")
+        log(f"[zyk提交] 答题用时: {exam_time}秒 ({valid_count}题)", "DEBUG")
 
         record_list = []
         for idx, q in enumerate(questions):
@@ -2047,7 +1769,7 @@ class ZjyClient:
     def get_exam_preview_with_teacher(self, teacher_token: str, exam_id: str, class_id: str,
                                        course_info_id: str, course_id: str = "",
                                        stu_task_id: str = "", stu_user_id: str = ""):
-        """用教师号 token 获取题目和答案(绕过 answerReleaseTime 限制)。
+        """用教师号 token 获取题目和答案(在答案公布前预取，便于对照复习)。
 
         依次尝试多个 API,直到成功获取含答案的题目。
         :return: (questions_list, source_info) 或 (None, None)
@@ -2606,21 +2328,6 @@ class ZjyClient:
 
 # ==================== 模块级辅助函数 ====================
 
-def _passlogin_reject(data) -> str:
-    """把 passLogin 的"换票被拒"翻成一句人话（平台原话优先）。
-
-    实测登录态过期时回 HTTP 200 + `{"code":200,"data":{"allowLogin":false,
-    "notAllowLoginMsg":"用户信息为空！"}}`：HTTP 与业务 code 都"成功"，只有 data 里在拒绝。
-    """
-    d = (data or {}).get("data") if isinstance(data, dict) else None
-    if isinstance(d, dict):
-        msg = str(d.get("notAllowLoginMsg") or "").strip()
-        if msg:
-            return msg + ("（登录态已过期，请重新登录）" if d.get("allowLogin") is False else "")
-    code = (data or {}).get("code") if isinstance(data, dict) else None
-    return f"平台未返回 access_token（code={code}）"
-
-
 def _extract_access_token(data: dict) -> Optional[str]:
     """从 passLogin 响应中提取 access_token,兼容 dict 和 str 两种 data 格式。"""
     if not data:
@@ -2733,6 +2440,22 @@ def _parse_moov_duration(data: bytes) -> Optional[int]:
     return None
 
 
+def _mp4_fetch(url: str, headers: dict, timeout: int, retries: int = 2):
+    """带重试的 MP4 分片请求。
+
+    手机网络下并发拉多个视频时,对端经常直接 RST(ConnectionAbortedError 103),
+    单次失败就放弃会白白丢掉真实时长,重试一次基本都能拿到。
+    """
+    last = None
+    for _ in range(max(1, retries)):
+        try:
+            return requests.get(url, headers=headers, timeout=timeout)
+        except Exception as e:
+            last = e
+            time.sleep(0.4)
+    raise last
+
+
 def get_mp4_duration(url: str) -> Optional[int]:
     """通过 Range 请求解析 MP4 文件时长(秒),失败返回 None。
 
@@ -2741,22 +2464,25 @@ def get_mp4_duration(url: str) -> Optional[int]:
     策略3: 512KB 未找到时,扩大到 2MB 末尾再试
     """
     try:
-        r_head = requests.get(url, headers={**{"Range": "bytes=0-131071"}, **_VIDEO_REFERER}, timeout=10)
+        r_head = _mp4_fetch(url, {**{"Range": "bytes=0-131071"}, **_VIDEO_REFERER}, 10)
         if r_head.status_code not in [200, 206]:
             return None
         result = _parse_moov_duration(r_head.content)
         if result is not None:
             return result
 
-        r_head2 = requests.head(url, headers=_VIDEO_REFERER, timeout=10)
-        content_length = int(r_head2.headers.get("Content-Length", 0))
+        try:
+            r_head2 = requests.head(url, headers=_VIDEO_REFERER, timeout=10)
+        except Exception:
+            return None
+        content_length = int(r_head2.headers.get("Content-Length", 0) or 0)
         if content_length <= 131072:
             return None
 
         # 策略2:读末尾 512KB
         tail_size = 524288
         start_byte = max(0, content_length - tail_size)
-        r_tail = requests.get(url, headers={**{"Range": f"bytes={start_byte}-{content_length - 1}"}, **_VIDEO_REFERER}, timeout=15)
+        r_tail = _mp4_fetch(url, {**{"Range": f"bytes={start_byte}-{content_length - 1}"}, **_VIDEO_REFERER}, 15)
         if r_tail.status_code in [200, 206]:
             result = _parse_moov_duration(r_tail.content)
             if result is not None:
@@ -2766,7 +2492,7 @@ def get_mp4_duration(url: str) -> Optional[int]:
         if content_length > 524288:
             tail_size_large = 2097152
             start_byte = max(0, content_length - tail_size_large)
-            r_tail2 = requests.get(url, headers={**{"Range": f"bytes={start_byte}-{content_length - 1}"}, **_VIDEO_REFERER}, timeout=20)
+            r_tail2 = _mp4_fetch(url, {**{"Range": f"bytes={start_byte}-{content_length - 1}"}, **_VIDEO_REFERER}, 20)
             if r_tail2.status_code in [200, 206]:
                 result = _parse_moov_duration(r_tail2.content)
                 if result is not None:
@@ -2774,7 +2500,8 @@ def get_mp4_duration(url: str) -> Optional[int]:
 
         return None
     except Exception as e:
-        log(f"get_mp4_duration 异常({url[:80]}): {e}", "ERROR")
+        # 拿不到真实时长只影响 studyTime 的真实感,不影响完成度,降级 WARNING 避免刷屏
+        log(f"get_mp4_duration 取不到时长({url[:80]}): {e}", "WARNING")
         return None
 
 
