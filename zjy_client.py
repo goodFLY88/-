@@ -1190,25 +1190,35 @@ class ZjyClient:
         """一键补签(进行中签到)。
 
         - 二维码签到(sign_type==3):generateQrCode + verifyQrCode
-        - 普通/手势/拍照签到:查本人记录 → PUT(minimal) → PUT(full) → POST 兜底
+        - 普通/手势/拍照签到:查本人记录 → PUT → POST 兜底
 
         :return: (ok: bool, msg: str)
         """
         if str(sign_type) == "3":  # 二维码签到
             return self._sign_qr_code(sign_id, teach_id)
-        return self._sign_normal(sign_id, class_id, course_id, course_info_id, teach_id)
+        return self._sign_normal(sign_id, class_id, course_id, course_info_id,
+                                 teach_id, gesture)
 
     def do_sign_ended(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
-                      sign_type: str, teach_id: str = "") -> tuple:
-        """已结束签到的补签逻辑:查本人记录 → PUT(minimal) → PUT(full) → POST。
+                      sign_type: str, teach_id: str = "", gesture: str = "") -> tuple:
+        """已结束签到的补签逻辑。
 
-        每一次写操作后都回读校验状态是否真的变成"已签"：服务器存在
-        返回 200 却没落库的情况（真机反馈"提示修改成功但没效果"），
-        只有回读确认为 1 才算成功，否则继续用更完整的参数重试。
+        参考 Ne0x-ai/icve-toolkit-android：
+        - 已结束的签到服务端不认"只有 id"的最小 PUT，必须直接发完整参数
+          （带课程/课堂/学生/手势），所以不再先发一次注定被拒的最小 PUT。
+        - 服务端在没有考勤记录时只允许 POST 新建，而 POST 会被"签到时间已结束"
+          挡住；_post_create_sign 里会临时把该签到的 endTime 推到未来，
+          POST 建好记录后立刻改回原值。
+        每次写操作后仍回读确认状态真的是 1，不信 200。
 
         :return: (ok: bool, msg: str)
         """
         my_record = self._find_my_record(sign_id, class_id)
+        if my_record and not my_record.get("id"):
+            # 命中了记录却没有主键：按 signId 再查一次，争取拿到正式考勤行
+            retry = self._refetch_record_with_id(sign_id)
+            if retry:
+                my_record = retry
 
         my_name = self.user_info.get("nickName", "") if self.user_info else ""
         my_no = self.user_info.get("userName", "") if self.user_info else ""
@@ -1231,42 +1241,44 @@ class ZjyClient:
         record_id = my_record.get("id") if my_record else None
 
         if not record_id:
-            # 无记录：POST 创建，然后回读确认
+            # 无记录：POST 创建（遇到"已结束"会临时开窗），回读确认
             ok, msg = self._post_create_sign(sign_id, class_id, course_id,
-                                             course_info_id, teach_id, my_record)
-            if ok and self._verify_sign_status(sign_id, class_id) == "1":
+                                             course_info_id, teach_id, my_record,
+                                             gesture)
+            if ok and self._confirm_signed(sign_id, class_id):
                 return True, "补签成功(新建记录)"
             if ok:
                 return False, "服务器返回成功但记录未生效，补签失败"
             return False, msg
 
-        # 第 1 次 PUT：最少参数
-        res = self.api_put("spoc/courseFaceTeachSignStudent", {
-            "id": record_id, "signId": sign_id, "signResultType": "1",
-        })
-        if self._verify_sign_status(sign_id, class_id) == "1":
-            return True, "补签成功"
-        put_msg = res.get("msg", "") if res else "接口请求失败"
-
-        # 第 2 次 PUT：完整参数（已结束的签到对参数要求更严）
-        res = self.api_put("spoc/courseFaceTeachSignStudent", {
+        # 直接发完整参数 PUT（已结束签到对参数要求严格）
+        body = {
             "id": record_id, "signId": sign_id, "signResultType": "1",
             "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
             "teachId": teach_id,
             "studentId": real_student_id, "studentName": real_student_name,
             "studentNo": real_student_no,
-        })
-        if self._verify_sign_status(sign_id, class_id) == "1":
-            return True, "补签成功(完整参数)"
-        if res:
-            put_msg = res.get("msg", put_msg) or put_msg
+        }
+        if gesture:
+            body["gesture"] = gesture
+        res = self.api_put("spoc/courseFaceTeachSignStudent", body)
+        if res and res.get("code") == 200:
+            if self._confirm_signed(sign_id, class_id):
+                return True, "补签成功"
+            put_msg = "服务器返回成功但状态未生效"
+        else:
+            put_msg = res.get("msg", "") if res else "接口请求失败"
+        if res and "重复签到" in str(res.get("msg", "")):
+            return True, "已签到过"
 
-        # 第 3 次 POST 兜底
+        # PUT 没生效，POST 兜底（内部遇"已结束"会开窗重试）
         ok, msg = self._post_create_sign(sign_id, class_id, course_id,
-                                         course_info_id, teach_id, my_record)
-        if self._verify_sign_status(sign_id, class_id) == "1":
+                                         course_info_id, teach_id, my_record, gesture)
+        if ok and self._confirm_signed(sign_id, class_id):
             return True, "补签成功(POST)"
-        return False, f"补签未生效（PUT:{put_msg}；POST:{msg}），服务器可能限制课后补签"
+        if ok:
+            return False, "服务器返回成功但记录未生效"
+        return False, f"补签未生效（PUT:{put_msg}；POST:{msg}）"
 
     # ── 签到内部方法 ──
 
@@ -1279,10 +1291,15 @@ class ZjyClient:
         qr_code_number = ""
 
         # 1. 优先从签到详情读取 qrCode(已结束签到仍能获取)
+        #    详情里的编号有两种放法：老的塞在 qrCode JSON 串里，
+        #    新的直接平铺成 qrCodeNumber。
         detail = self.api_get(f"spoc/courseFaceTeachSign/{sign_id}")
         if detail and detail.get("data"):
-            qr_raw = detail["data"].get("qrCode", "")
-            if qr_raw:
+            dd = detail["data"]
+            if dd.get("qrCodeNumber"):
+                qr_code_number = str(dd["qrCodeNumber"])
+            qr_raw = dd.get("qrCode", "")
+            if qr_raw and not qr_code_number:
                 try:
                     qr_obj = json.loads(qr_raw) if isinstance(qr_raw, str) else qr_raw
                     qr_code_number = str(qr_obj.get("qrCodeNumber", ""))
@@ -1313,63 +1330,71 @@ class ZjyClient:
         return False, result.get("msg", "验证二维码失败") if result else "接口请求失败"
 
     def _sign_normal(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
-                     teach_id: str) -> tuple:
-        """普通/手势签到:查本人记录 → PUT(minimal) → PUT(full) → POST 兜底。
+                     teach_id: str, gesture: str = "") -> tuple:
+        """普通/手势签到:查本人记录 → PUT → POST 兜底。
 
-        与 do_sign_ended 一样，每次写操作后回读校验，避免"假成功"。
+        - 有手势轨迹时先发完整参数（最小参数不带 gesture，服务端要么拒、
+          要么按无手势入账）。
+        - 每次写操作后回读校验，避免"假成功"。
         """
         my_record = self._find_my_record(sign_id, class_id)
+        if my_record and not my_record.get("id"):
+            retry = self._refetch_record_with_id(sign_id)
+            if retry:
+                my_record = retry
 
-        if not my_record:
-            ok, msg = self._post_create_sign(sign_id, class_id, course_id,
-                                             course_info_id, teach_id)
-            if ok and self._verify_sign_status(sign_id, class_id) == "1":
-                return True, "签到成功(新建记录)"
-            if ok:
-                return False, "服务器返回成功但记录未生效"
-            return False, msg
-
-        record_id = my_record.get("id")
-        real_student_no = my_record.get("studentNo") or self.user_info.get("userName", "")
-        real_student_name = my_record.get("studentName") or self.user_info.get("nickName", "")
-        real_student_id = my_record.get("studentId") or (str(self.stu_id) if self.stu_id else "")
-
-        if str(my_record.get("signResultType", "0")) == "1":
+        if str((my_record or {}).get("signResultType", "")) == "1":
             return True, "已签到过"
+
+        info = self.user_info or {}
+        record_id = (my_record or {}).get("id")
+        real_student_no = ((my_record or {}).get("studentNo")
+                           or info.get("userName", ""))
+        real_student_name = ((my_record or {}).get("studentName")
+                             or info.get("nickName", ""))
+        real_student_id = ((my_record or {}).get("studentId")
+                           or (str(self.stu_id) if self.stu_id else ""))
 
         if not record_id:
             ok, msg = self._post_create_sign(sign_id, class_id, course_id,
-                                             course_info_id, teach_id, my_record)
-            if ok and self._verify_sign_status(sign_id, class_id) == "1":
+                                             course_info_id, teach_id, my_record,
+                                             gesture)
+            if ok and self._confirm_signed(sign_id, class_id):
                 return True, "签到成功(新建记录)"
             if ok:
                 return False, "服务器返回成功但记录未生效"
             return False, msg
 
-        # 第1次PUT:最少参数(进行中的签到用这个就够了)
-        result = self.api_put("spoc/courseFaceTeachSignStudent", {
-            "id": record_id, "signId": sign_id, "signResultType": "1",
-        })
-        if self._verify_sign_status(sign_id, class_id) == "1":
-            return True, "签到成功"
-        put_msg = result.get("msg", "") if result else "接口请求失败"
-
-        # 第2次PUT:完整参数(已结束的签到需要更多参数)
-        result = self.api_put("spoc/courseFaceTeachSignStudent", {
+        full_body = {
             "id": record_id, "signId": sign_id, "signResultType": "1",
             "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
             "teachId": teach_id,
-            "studentId": real_student_id, "studentName": real_student_name, "studentNo": real_student_no,
-        })
-        if self._verify_sign_status(sign_id, class_id) == "1":
-            return True, "签到成功(完整参数)"
-        if result:
-            put_msg = result.get("msg", put_msg) or put_msg
+            "studentId": real_student_id, "studentName": real_student_name,
+            "studentNo": real_student_no,
+        }
+        if gesture:
+            full_body["gesture"] = gesture
+        minimal_body = {"id": record_id, "signId": sign_id, "signResultType": "1"}
 
-        # 两次PUT都失败,回退POST
-        ok, msg = self._post_create_sign(sign_id, class_id, course_id, course_info_id, teach_id, my_record)
-        if self._verify_sign_status(sign_id, class_id) == "1":
+        put_msg = ""
+        bodies = [full_body, minimal_body] if gesture else [minimal_body, full_body]
+        for body in bodies:
+            result = self.api_put("spoc/courseFaceTeachSignStudent", body)
+            if result and result.get("code") == 200:
+                if self._confirm_signed(sign_id, class_id):
+                    return True, "签到成功"
+                put_msg = "服务器返回成功但状态未生效"
+                continue
+            if result and "重复签到" in str(result.get("msg", "")):
+                return True, "已签到过"
+            put_msg = (result.get("msg", "") if result else "接口请求失败") or put_msg
+
+        ok, msg = self._post_create_sign(sign_id, class_id, course_id,
+                                         course_info_id, teach_id, my_record, gesture)
+        if ok and self._confirm_signed(sign_id, class_id):
             return True, msg
+        if ok:
+            return False, "服务器返回成功但记录未生效"
         return False, f"签到未生效（PUT:{put_msg}；POST:{msg}）"
 
     def _verify_sign_status(self, sign_id: str, class_id: str) -> Optional[str]:
@@ -1394,15 +1419,21 @@ class ZjyClient:
             log(f"回读签到状态失败: {e}", "WARNING")
             return "?"
 
-    def _fetch_sign_records(self, sign_id: str, class_id: str) -> list:
-        """查询某签到活动的所有学生签到记录（带缓存 + 命中即停）。
+    def _confirm_signed(self, sign_id: str, class_id: str, tries: int = 3) -> bool:
+        """回查本人记录，确认状态真的写进去了。
 
-        性能修复（真机反馈"取签到很慢"）：
-        1. 原来三个候选接口**全部**都要请求一遍（没有 break），
-           即使第一个就返回了数据 → 每条签到白跑 2 次请求。
-           改为拿到数据立即 break。
-        2. 同一签到会被 UI 与监听线程反复查询 → 加 15 秒 TTL 缓存。
+        服务端对"能接受但写不进去"的请求照样返回 200；间隔 1 秒重试几次，
+        避开刚写完的瞬时不可见（照搬 Ne0x-ai/icve-toolkit-android）。
         """
+        for i in range(max(1, tries)):
+            if self._verify_sign_status(sign_id, class_id) == "1":
+                return True
+            if i + 1 < tries:
+                time.sleep(1.0)
+        return False
+
+    def _fetch_sign_records(self, sign_id: str, class_id: str) -> list:
+        """查询某签到活动的所有学生签到记录（带缓存 + 命中即停）。"""
         key = (sign_id, class_id)
         now = time.time()
         cache = getattr(self, "_rec_cache", None)
@@ -1453,39 +1484,45 @@ class ZjyClient:
     def _match_my_record(self, records: list) -> Optional[dict]:
         """从签到记录中匹配当前用户的记录。
 
-        匹配优先级:studentId > studentName > studentNo
+        同一名学生可能同时出现在 listAll/list/notSign 三个返回里：
+        listAll 的行带 id（能 PUT 更新已有考勤），notSign 的行常常只有
+        studentId 没有 id（只能 POST 新建，会被"签到时间已结束"挡回来）。
+        所以不能"取第一个命中的"，要按分数取最优：
+        带 id 优先 > studentId 命中 > 姓名命中 > 学号命中。
         """
         my_name = self.user_info.get("nickName", "") if self.user_info else ""
         my_no = self.user_info.get("userName", "") if self.user_info else ""
-        stu_id = (self.user_info.get("id") or self.user_info.get("userId") or self.stu_id) if self.user_info else self.stu_id
+        stu_id = (self.user_info.get("id") or self.user_info.get("userId")
+                  or self.stu_id) if self.user_info else self.stu_id
 
+        best, best_score = None, 0
         for r in records:
-            rsid = r.get("studentId")
-            rname = r.get("studentName", "")
-            rno = r.get("studentNo", "")
-            if (stu_id and str(stu_id) == str(rsid)):
-                return r
-            if (my_name and my_name == rname):
-                return r
-            if (my_no and my_no == rno):
-                return r
-        return None
+            hit_stu = bool(stu_id) and str(stu_id) == str(r.get("studentId"))
+            hit_name = bool(my_name) and my_name == r.get("studentName", "")
+            hit_no = bool(my_no) and my_no == r.get("studentNo", "")
+            if not (hit_stu or hit_name or hit_no):
+                continue
+            score = ((4 if r.get("id") else 0)
+                     + (2 if hit_stu else 0)
+                     + (1 if hit_name else 0)
+                     + (1 if hit_no else 0))
+            if score > best_score:
+                best, best_score = r, score
+        return best
 
     def _find_my_record(self, sign_id: str, class_id: str) -> Optional[dict]:
-        """跨候选接口定位"本人"在该签到活动里的记录。
+        """跨候选接口定位"本人"在该签到活动里的记录（带 id 的优先）。
 
-        为什么必须跨接口查：page/listAll 往往只返回已签/部分记录，本人
-        未签时在那里根本匹配不到；真正带本人主键 id 的"未签"记录在
-        page/notSign 里。只查第一个接口 → 匹配不到本人 → 走 POST 新建
-        → 服务器返回 200 却不落库（真机踩过的"假成功"）。
-
-        这里按候选接口逐个查、命中即停：已签的情况第一个就命中（快），
-        未签的情况多查一次才拿到真实 id（准）。
+        page/listAll 往往只返回带 id 的正式考勤行，未签时可能匹配不到；
+        page/notSign 里有本人行但可能没有 id。这里三个候选接口都查：
+        一旦拿到带 id 的记录就立即返回；只拿到无 id 的记录就继续找，
+        最后再按 signId 重查一次 listAll。
         """
         try:
             self._rec_cache.pop((sign_id, class_id), None)
         except Exception:
             pass
+        fallback = None
         for api in ["spoc/courseFaceTeachSignStudent/page/listAll",
                     "spoc/courseFaceTeachSignStudent/list",
                     "spoc/courseFaceTeachSignStudent/page/notSign"]:
@@ -1500,17 +1537,85 @@ class ZjyClient:
                     log(f"[记录] 命中 {api}: id={my.get('id')} "
                         f"status={my.get('signResultType')} "
                         f"stu={my.get('studentName')}", "DEBUG")
-                    return my
+                    if my.get("id"):
+                        return my
+                    if fallback is None:
+                        fallback = my
             except Exception as e:
                 log(f"定位本人签到记录异常({api}): {e}", "ERROR")
+        if fallback is None:
+            return None
+        retry = self._refetch_record_with_id(sign_id)
+        return retry or fallback
+
+    def _refetch_record_with_id(self, sign_id: str) -> Optional[dict]:
+        """记录命中但没有 id 时，不带 classId 过滤再查一次 listAll，
+        争取拿到带 id 的正式考勤行（照搬 Ne0x-ai/icve-toolkit-android）。"""
+        for params in ({"signId": sign_id, "pageNum": "1", "pageSize": "500"},
+                       {"signId": sign_id, "pageNum": "1", "pageSize": "2000",
+                        "classId": ""}):
+            try:
+                data = self.api_get("spoc/courseFaceTeachSignStudent/page/listAll",
+                                    params)
+                rows = self.extract_rows(data) or []
+            except Exception as e:
+                log(f"重查签到记录异常: {e}", "WARNING")
+                continue
+            rec = self._match_my_record(rows)
+            if rec and rec.get("id"):
+                return rec
         return None
 
-    def _post_create_sign(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
-                           teach_id: str, my_record: Optional[dict] = None) -> tuple:
-        """POST 创建签到记录(兜底方案)。"""
+    def _open_sign_window(self, sign_id: str, seconds: int = 60) -> str:
+        """临时把签到的 endTime 推到未来，返回原始值（拿不到原值就不开窗）。
+
+        照搬 Ne0x-ai/icve-toolkit-android：服务端对 POST 新建考勤的时间校验
+        只认签到自身的 endTime（不看 state），把截止时间往后推 60 秒即可
+        让"没有考勤记录"的账号补建记录，随后立刻改回原值。
+        :return: 原始 endTime 字符串；失败返回 ""
+        """
+        try:
+            detail = self.api_get(f"spoc/courseFaceTeachSign/{sign_id}")
+            dd = (detail or {}).get("data") or {}
+            orig_end = str(dd.get("endTime") or "")
+            if not orig_end:
+                log(f"[补签] 开窗失败：拿不到原 endTime signId={sign_id}", "WARNING")
+                return ""
+            new_end = time.strftime("%Y-%m-%d %H:%M:%S",
+                                    time.localtime(time.time() + seconds))
+            res = self.api_put("spoc/courseFaceTeachSign",
+                               {"id": sign_id, "endTime": new_end})
+            ok = bool(res and res.get("code") == 200)
+            log(f"[补签] 开窗 {new_end[11:19]} {'成功' if ok else '失败'}",
+                "DEBUG" if ok else "WARNING")
+            return orig_end if ok else ""
+        except Exception as e:
+            log(f"[补签] 开窗异常: {e}", "WARNING")
+            return ""
+
+    def _restore_sign_window(self, sign_id: str, orig_end: str) -> bool:
+        """把 endTime 改回原值。失败返回 False，调用方要把它写进日志提示。"""
+        try:
+            res = self.api_put("spoc/courseFaceTeachSign",
+                               {"id": sign_id, "endTime": orig_end})
+            return bool(res and res.get("code") == 200)
+        except Exception:
+            return False
+
+    def _post_create_sign(self, sign_id: str, class_id: str, course_id: str,
+                           course_info_id: str, teach_id: str,
+                           my_record: Optional[dict] = None,
+                           gesture: str = "") -> tuple:
+        """POST 创建签到记录(兜底方案)。
+
+        服务端以"签到时间已结束"拒绝时：先确认本人确实没有已签记录
+        （避免白白给别人开窗），然后临时把 endTime 推到未来 60 秒，
+        POST 建好记录立刻改回原值；无论 POST 成败都会恢复。
+        """
         my_name = self.user_info.get("nickName", "") if self.user_info else ""
         my_no = self.user_info.get("userName", "") if self.user_info else ""
-        stu_id = (self.user_info.get("id") or self.user_info.get("userId") or self.stu_id) if self.user_info else self.stu_id
+        stu_id = (self.user_info.get("id") or self.user_info.get("userId")
+                  or self.stu_id) if self.user_info else self.stu_id
 
         if my_record:
             real_student_no = my_record.get("studentNo") or my_no
@@ -1524,13 +1629,61 @@ class ZjyClient:
         post_body = {
             "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
             "signId": sign_id, "signResultType": "1", "teachId": teach_id,
-            "studentId": real_student_id, "studentName": real_student_name, "studentNo": real_student_no,
+            "studentId": real_student_id, "studentName": real_student_name,
+            "studentNo": real_student_no,
         }
+        if gesture:
+            post_body["gesture"] = gesture
         result = self.api_post("spoc/courseFaceTeachSignStudent", post_body)
         if result and result.get("code") == 200:
-            return True, "签到成功(POST补签)"
+            if self._confirm_signed(sign_id, class_id):
+                return True, "签到成功(POST补签)"
+            return False, "服务端返回成功，但没查到考勤记录"
         if result and "重复签到" in str(result.get("msg", "")):
             return True, "已签到过"
+
+        # 已结束的签到：服务端时间校验只认 endTime，临时开窗
+        if result and "已结束" in str(result.get("msg", "")):
+            try:
+                mine = self._match_my_record(
+                    self._fetch_sign_records(sign_id, class_id))
+            except Exception:
+                mine = None
+            if str((mine or {}).get("signResultType", "")) == "1":
+                return True, "已签到过"
+            if not gesture:
+                try:
+                    dd = (self.api_get(
+                        f"spoc/courseFaceTeachSign/{sign_id}") or {}).get("data") or {}
+                    if str(dd.get("signType")) == "2" and dd.get("gesture"):
+                        raw_g = dd["gesture"]
+                        if isinstance(raw_g, list):
+                            gesture = json.dumps([int(x) for x in raw_g],
+                                                 separators=(",", ":"))
+                        elif isinstance(raw_g, str) and raw_g.startswith("["):
+                            gesture = json.dumps([int(x) for x in json.loads(raw_g)],
+                                                 separators=(",", ":"))
+                        if gesture:
+                            post_body["gesture"] = gesture
+                except Exception:
+                    pass
+            orig_end = self._open_sign_window(sign_id)
+            if orig_end:
+                restored = False
+                try:
+                    result = self.api_post("spoc/courseFaceTeachSignStudent", post_body)
+                finally:
+                    restored = self._restore_sign_window(sign_id, orig_end)
+                    if not restored:
+                        log(f"补签窗口恢复失败 signId={sign_id}，原 endTime={orig_end}，"
+                            "请手动核对", "ERROR")
+                if result and result.get("code") == 200:
+                    if self._confirm_signed(sign_id, class_id):
+                        return True, ("补签成功" if restored else
+                                      "补签成功，但签到截止时间恢复失败，请告知老师核对")
+                    return False, "补签被接受但没有落库"
+                if result and "重复签到" in str(result.get("msg", "")):
+                    return True, "已签到过"
         return False, result.get("msg", "请求失败") if result else "接口请求失败"
 
     # ==================== 资源库(zyk)答案抓取 ====================

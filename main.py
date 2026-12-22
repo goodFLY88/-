@@ -107,7 +107,7 @@ def _patch_pil_rectangle():
 
 _patch_pil_rectangle()
 
-APP_VERSION = "v1.3.16"
+APP_VERSION = "v1.3.17"
 
 
 def _append_diag(text):
@@ -1331,6 +1331,8 @@ class CourseSelectScreen(MDScreen):
             # 关键:带原记录主键 id,让 do_sign_action 走 PUT 更新
             # (改签"已签→未签"必须覆盖原记录,POST 新建覆盖不了)
             "id": sign.get("recordId", ""),
+            # 手势签到改签时完整参数 PUT 要带手势（do_sign_action 内部还原成 API 格式）
+            "gesture": sign.get("gesture", ""),
         }
         self.append(f">> 改签为{SIGN_STATUS_MAP.get(status_type,status_type)}...")
         def work():
@@ -1343,6 +1345,14 @@ class CourseSelectScreen(MDScreen):
                     rec = client._find_my_record(sign["signId"], cid)
                 except Exception:
                     rec = None
+                if rec and not rec.get("id"):
+                    # 命中的记录没有主键：按 signId 重查 listAll 拿带 id 的正式考勤行
+                    try:
+                        rec2 = client._refetch_record_with_id(sign["signId"])
+                        if rec2:
+                            rec = rec2
+                    except Exception:
+                        pass
                 if rec:
                     if rec.get("id"):
                         payload["id"] = rec["id"]

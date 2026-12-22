@@ -43,6 +43,28 @@ def convert_gesture(raw) -> str:
     return str(raw) if raw else ""
 
 
+def gesture_for_api(raw) -> str:
+    """把展示用的手势（1-based 字符串，如 "2459"）还原成写接口要的
+    0-based JSON 数组字符串（如 "[1,3,4,8]"）。
+
+    列表里的 gesture 是 convert_gesture() 转出来给人看的；
+    直接拿展示串去 POST/PUT 服务端会当成无效手势（要么拒、要么静默不落库）。
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith("["):
+        try:
+            arr = json.loads(s)
+            return json.dumps([int(x) for x in arr], separators=(",", ":"))
+        except Exception:
+            return ""
+    digits = [c for c in s if c.isdigit()]
+    if not digits:
+        return ""
+    return json.dumps([int(c) - 1 for c in digits], separators=(",", ":"))
+
+
 # ==================== 签到列表查询 ====================
 
 def get_signs(client: ZjyClient, class_id: str, course_info_id: str, course_id: str,
@@ -211,13 +233,16 @@ def one_click_sign(client: ZjyClient, sign: dict) -> dict:
     sign_type = sign.get("signType", "")
     teach_id = sign.get("teachId", "")
     is_ended = sign.get("isEnded", False)
+    # 手势签到要把 gesture 带上（还原成写接口要的 0-based 数组串），
+    # 否则服务端校验不过 / 静默不落库
+    gesture = gesture_for_api(sign.get("gesture"))
 
     if is_ended:
-        ok, msg = client.do_sign_ended(sign_id, class_id, course_id, course_info_id, sign_type, teach_id)
+        ok, msg = client.do_sign_ended(sign_id, class_id, course_id, course_info_id, sign_type, teach_id,
+                                       gesture=gesture)
     else:
-        # 手势签到要把 gesture 带上，否则服务端校验不过
         ok, msg = client.do_sign(sign_id, class_id, course_id, course_info_id, sign_type, teach_id,
-                                 sign.get("gesture", ""))
+                                 gesture=gesture)
 
     if ok:
         log(f"[{nickname}] 签到成功: {msg}", "SUCCESS")
@@ -286,12 +311,24 @@ def do_sign_action(client: ZjyClient, payload: dict) -> dict:
         id(可选,已有记录id;为空则POST新建),
         classId, courseId, courseInfoId,
         signId, signResultType, teachId,
-        studentId, studentName, studentNo
+        studentId, studentName, studentNo,
+        gesture(可选,展示用 1-based 手势串)
     :return: {"code": 200/500, "msg": "..."}
     """
     nickname = (client.user_info or {}).get("nickName", "未知")
     sign_id = payload["signId"]
-    sign_result_type = payload["signResultType"]
+    sign_result_type = str(payload["signResultType"])
+    gesture = gesture_for_api(payload.get("gesture"))
+
+    def _verified() -> tuple:
+        """回读校验。服务器常"返回 200 但没落库"（改未签到踩过），
+        不校验就会提示"修改成功"而实际没效果。"""
+        actual = client._verify_sign_status(sign_id, payload.get("classId", ""))
+        if actual == "?":
+            return True, ""          # 查不到状态不算失败，按接口结果
+        if sign_result_type == "0":
+            return (actual in (None, "0")), actual
+        return (actual == sign_result_type), actual
 
     if not payload.get("id"):
         # 无ID=未签到记录,POST创建(必须包含学生信息字段)
@@ -306,77 +343,68 @@ def do_sign_action(client: ZjyClient, payload: dict) -> dict:
             "studentName": payload["studentName"],
             "studentNo": payload["studentNo"],
         }
+        if gesture:
+            body["gesture"] = gesture
         res = client.api_post("spoc/courseFaceTeachSignStudent", body)
         log(f"[{nickname}] [改签] POST创建: code={res.get('code') if res else 'None'}, msg={res.get('msg','') if res else '无响应'}", "DEBUG")
-    else:
-        # 有ID=已存在记录
-        record_id = payload["id"]
-
-        # 第1次PUT:最少参数(进行中的签到)
-        res = client.api_put("spoc/courseFaceTeachSignStudent", {
-            "id": record_id,
-            "signId": sign_id,
-            "signResultType": sign_result_type,
-        })
-        log(f"[{nickname}] [改签] PUT(minimal): code={res.get('code') if res else 'None'}, msg={res.get('msg','') if res else '无响应'}", "DEBUG")
-
-        if not res or res.get("code") != 200:
-            put_msg = res.get("msg", "") if res else "接口请求失败"
-            # 第2次PUT:完整参数(已结束的签到需要更多参数)
-            if "签到时间已结束" in put_msg or "已结束" in put_msg:
-                res = client.api_put("spoc/courseFaceTeachSignStudent", {
-                    "id": record_id,
-                    "signId": sign_id,
-                    "signResultType": sign_result_type,
-                    "classId": payload["classId"],
-                    "courseId": payload["courseId"],
-                    "courseInfoId": payload["courseInfoId"],
-                    "teachId": payload["teachId"],
-                    "studentId": payload["studentId"],
-                    "studentName": payload["studentName"],
-                    "studentNo": payload["studentNo"],
-                })
-                log(f"[{nickname}] [改签] PUT(full): code={res.get('code') if res else 'None'}, msg={res.get('msg','') if res else '无响应'}", "DEBUG")
-
-            # PUT都失败,回退POST(必须包含学生信息字段)
-            if not res or res.get("code") != 200:
-                post_body = {
-                    "classId": payload["classId"],
-                    "courseId": payload["courseId"],
-                    "courseInfoId": payload["courseInfoId"],
-                    "signId": sign_id,
-                    "signResultType": sign_result_type,
-                    "teachId": payload["teachId"],
-                    "studentId": payload["studentId"],
-                    "studentName": payload["studentName"],
-                    "studentNo": payload["studentNo"],
-                }
-                res = client.api_post("spoc/courseFaceTeachSignStudent", post_body)
-                log(f"[{nickname}] [改签] POST(回退): code={res.get('code') if res else 'None'}, msg={res.get('msg','') if res else '无响应'}", "DEBUG")
-
-    if res and res.get("code") == 200:
-        _invalidate_sign_cache()   # 状态已变，下次拉取要拿最新
-        # 回读校验：服务器常"返回 200 但没落库"（改未签到踩过），
-        # 不校验就会提示"修改成功"而实际没效果。
-        actual = client._verify_sign_status(sign_id, payload.get("classId", ""))
-        want = str(sign_result_type)
-        if actual == "?":
-            ok_verified = True      # 查不到状态不算失败，按接口结果
-        elif want == "0":
-            ok_verified = actual in (None, "0")   # 无记录也等于未签
-        else:
-            ok_verified = actual == want
-        if not ok_verified:
+        if res and res.get("code") == 200:
+            _invalidate_sign_cache()
+            ok_v, actual = _verified()
+            if ok_v:
+                return {"code": 200, "msg": "修改成功"}
             msg = f"服务器未生效(当前状态:{actual if actual else '无记录'})"
             log(f"[{nickname}] 签到状态修改未生效: {msg}", "WARNING")
             return {"code": 500, "msg": msg}
-        # 检查是否"重复签到"(视为成功)
-        if "重复签到" in str(res.get("msg", "")):
+        err_msg = res.get("msg", "操作失败") if res else "请求接口失败"
+        log(f"[{nickname}] 签到状态修改失败: {err_msg}", "WARNING")
+        return {"code": 500, "msg": err_msg}
+
+    # 有ID=已存在记录。
+    # 先最小参数 PUT（进行中的签到就吃这套），失败后无论服务端说什么都再发
+    # 一次完整参数 PUT（已结束的签到不认最小参数，且平台对"已结束"的措辞换过）。
+    # 不再回退 POST：记录已经存在，POST 只会再插一条矛盾考勤。
+    record_id = payload["id"]
+    minimal_body = {
+        "id": record_id,
+        "signId": sign_id,
+        "signResultType": sign_result_type,
+    }
+    full_body = {
+        "id": record_id,
+        "signId": sign_id,
+        "signResultType": sign_result_type,
+        "classId": payload["classId"],
+        "courseId": payload["courseId"],
+        "courseInfoId": payload["courseInfoId"],
+        "teachId": payload["teachId"],
+        "studentId": payload["studentId"],
+        "studentName": payload["studentName"],
+        "studentNo": payload["studentNo"],
+    }
+    if gesture:
+        full_body["gesture"] = gesture
+
+    res = None
+    last_msg = ""
+    for tag, body in (("minimal", minimal_body), ("full", full_body)):
+        res = client.api_put("spoc/courseFaceTeachSignStudent", body)
+        log(f"[{nickname}] [改签] PUT({tag}): code={res.get('code') if res else 'None'}, msg={res.get('msg','') if res else '无响应'}", "DEBUG")
+        if res and res.get("code") == 200:
+            _invalidate_sign_cache()
+            ok_v, actual = _verified()
+            if ok_v:
+                if "重复签到" in str(res.get("msg", "")):
+                    log(f"[{nickname}] 签到状态已修改(已存在)", "INFO")
+                    return {"code": 200, "msg": "修改成功(已存在)"}
+                log(f"[{nickname}] 签到状态已修改并已确认", "INFO")
+                return {"code": 200, "msg": "修改成功"}
+            last_msg = f"服务器未生效(当前状态:{actual if actual else '无记录'})"
+            continue
+        last_msg = (res.get("msg", "") if res else "请求接口失败") or "操作失败"
+        if "重复签到" in last_msg:
             log(f"[{nickname}] 签到状态已修改(已存在)", "INFO")
             return {"code": 200, "msg": "修改成功(已存在)"}
-        log(f"[{nickname}] 签到状态已修改并已确认", "INFO")
-        return {"code": 200, "msg": "修改成功"}
 
-    err_msg = res.get("msg", "操作失败") if res else "请求接口失败"
-    log(f"[{nickname}] 签到状态修改失败: {err_msg}", "WARNING")
-    return {"code": 500, "msg": err_msg}
+    msg = last_msg or "操作失败"
+    log(f"[{nickname}] 签到状态修改未生效: {msg}", "WARNING")
+    return {"code": 500, "msg": msg}
