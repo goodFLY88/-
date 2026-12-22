@@ -64,6 +64,10 @@ jobs:
               }
               patch_gradle
 
+              # buildozer 会把仓库里的 38.0.0-rc2 规范化成 38.0.0rc2 去装，
+              # sdkmanager 找不到就整包失败；先打补丁跳过 rc 版本
+              python3 ci/patch_buildozer.py || exit 1
+
               # 循环：每次失败后 patch，再重试
               for i in 1 2 3 4 5 6; do
                 echo "=== build attempt $i ==="

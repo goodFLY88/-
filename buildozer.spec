@@ -52,9 +52,6 @@ android.permissions = INTERNET
 # targetSdk 36 在安卓 17 真机上完全兼容运行（向下兼容是标准场景），
 # 且拿到 16KB 内存页支持才是安卓 17 不崩的关键（见下方 NDK 28c）。
 android.api = 36
-# 显式锁 build-tools：新版 buildozer 默认要 38.0.0rc2（无连字符），
-# 而 Google SDK 仓库里叫 38.0.0-rc2，sdkmanager 找不到直接失败。
-android.build_tools_version = 36.0.0
 # NDK 必须 r27+，r28c 起完整支持 16KB 内存页对齐：
 # 安卓 15+ 新机（含全部安卓 17 机型）默认 16KB 页，旧 NDK 编出的 .so
 # 是 4KB 对齐，在这些设备上 dlopen 直接失败 → 启动闪退。
