@@ -15,11 +15,8 @@ from typing import Optional, Union
 from urllib.parse import quote
 
 import requests
-try:
-    from Crypto.Cipher import AES
-    from Crypto.Util.Padding import pad
-except Exception:  # 安卓端 p4a 装不上 pycryptodome，回退纯 Python 兼容层
-    from aes_compat import AES, pad
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad
 
 from utils import log
 
@@ -135,11 +132,11 @@ class ZjyClient:
             if resp.status_code == 200 and resp.json().get("code") == 200:
                 self.user_info = resp.json().get("user", {})
 
-                # 从 JWT payload 解析 user_id 作为 stu_id
+                # 从 JWT payload 解析 user_id 作为 stu_id（JWT 为 Base64URL 编码）
                 try:
                     payload = t.split('.')[1]
-                    payload += '=' * (4 - len(payload) % 4)
-                    jwt_data = json.loads(base64.b64decode(payload))
+                    payload += '=' * (-len(payload) % 4)
+                    jwt_data = json.loads(base64.urlsafe_b64decode(payload))
                     self.stu_id = str(jwt_data.get("user_id", ""))
                 except Exception:
                     self.stu_id = None
@@ -275,27 +272,29 @@ class ZjyClient:
                 log(f"GET {path} 异常: {e}", "ERROR")
         return None
 
-    def api_post(self, path: str, body: Optional[dict] = None, timeout: int = 10) -> Optional[dict]:
+    def api_post(self, path: str, body: Optional[dict] = None, timeout: int = 10,
+                 headers: Optional[dict] = None) -> Optional[dict]:
         """主域 POST 请求。
 
         spoc/ 路径需特殊编码:JSON 序列化后对 % 做 %25 转义(抓包确认服务端要求)。
         """
         try:
+            req_headers = dict(headers) if headers else {}
             if path.startswith("spoc/") and isinstance(body, dict):
                 payload_str = json.dumps(body, ensure_ascii=False)
                 escaped_payload_str = payload_str.replace("%", "%25")
-                headers = {"Content-Type": "application/json;charset=UTF-8"}
+                req_headers["Content-Type"] = "application/json;charset=UTF-8"
                 resp = _try(lambda: self.session.post(
                     f"{BASE_URL}/{path}",
                     data=escaped_payload_str.encode("utf-8"),
-                    headers=headers,
+                    headers=req_headers,
                     timeout=timeout,
                 ), only=(requests.exceptions.ConnectTimeout,))
             else:
                 # POST 有副作用（写进度、写考勤），只重试"连都没连上"的超时，
                 # 请求已经发出去之后再重试可能重复提交
                 resp = _try(lambda: self.session.post(
-                    f"{BASE_URL}/{path}", json=body, timeout=timeout),
+                    f"{BASE_URL}/{path}", json=body, headers=req_headers or None, timeout=timeout),
                     only=(requests.exceptions.ConnectTimeout,))
             if resp.status_code == 200:
                 return resp.json()
@@ -308,17 +307,16 @@ class ZjyClient:
             log(f"POST {path} 异常: {e}", "ERROR")
         return None
 
-    # ==================== 主域 Web 头请求(课堂教学/测验) ====================
-    # 课堂教学(courseFaceTeachInfo)、课前测验(spoc/test/*)这些新版学习空间的接口
-    # 会校验客户端版本:带 App 的 Android 头(log-equipment=1、2.5.6)会被平台以
-    # 「平台核心功能已更新，旧版本无法正常使用」拒绝(500),必须伪装成 Web 端。
-    # 只在这几个接口上用 Web 头,不影响作业/签到等走 App 头的请求。
+    # 新版课堂教学/测验接口拒绝旧版 Android 头，请求时覆写为 Web 端并移除 App 版本头
     _WEB_HEADERS = {
         "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                        "AppleWebKit/537.36 (KHTML, like Gecko) "
                        "Chrome/131.0.0.0 Safari/537.36"),
         "log-equipment": "3",
         "platform-type": "3",
+        "log-equipment-app-version": None,
+        "log-equipment-model": None,
+        "log-equipment-api-version": None,
     }
 
     def api_get_web(self, path: str, params: Optional[dict] = None, timeout: int = 10,
@@ -369,6 +367,10 @@ class ZjyClient:
             resp = self.session.put(f"{BASE_URL}/{path}", json=body, timeout=timeout)
             if resp.status_code == 200:
                 return resp.json()
+            try:
+                return resp.json()
+            except Exception:
+                pass
         except Exception as e:
             log(f"PUT {path} 异常: {e}", "ERROR")
         return None
@@ -554,12 +556,15 @@ class ZjyClient:
         def _fetch_spoc():
             spoc_data = self.api_get("spoc/courseInfoStudent/myCourseList",
                                      {"pageNum": 1, "pageSize": 100, "flag": "3"})
+            ok = isinstance(spoc_data, dict) and spoc_data.get("code") == 200
             rows = self.extract_rows(spoc_data)
             if not rows:
-                spoc_data = self.api_get("spoc/courseInfoStudent/app/myCourseList",
-                                         {"pageNum": 1, "pageSize": 100})
-                rows = self.extract_rows(spoc_data)
-            return rows or []
+                spoc_data2 = self.api_get("spoc/courseInfoStudent/app/myCourseList",
+                                          {"pageNum": 1, "pageSize": 100})
+                if isinstance(spoc_data2, dict) and spoc_data2.get("code") == 200:
+                    ok = True
+                rows = self.extract_rows(spoc_data2)
+            return ok, rows or []
 
         def _fetch_mooc():
             mooc_params = {
@@ -567,16 +572,18 @@ class ZjyClient:
                 "selectType": "0", "courseType": "0",
                 "token": self.token, "userId": self.stu_id,
             }
-            return self.extract_rows(self.api_get("spoc/course/mooc/getMyCourseList", mooc_params)) or []
+            mooc_data = self.api_get("spoc/course/mooc/getMyCourseList", mooc_params)
+            ok = isinstance(mooc_data, dict) and mooc_data.get("code") == 200
+            return ok, self.extract_rows(mooc_data) or []
 
         def _fetch_zyk():
             if not self.zyk_token and not self.auth_zyk_domain():
                 pass  # 鉴权失败也继续,后续业务接口会重试
             data = self.api_get_zyk("teacher/courseInfoStudent/myCourseList",
                                     {"pageNum": 1, "pageSize": 100})
-            if isinstance(data, dict):
-                return data.get("rows") or []
-            return []
+            if isinstance(data, dict) and data.get("code") in (200, 0, None) and "rows" in data:
+                return True, data.get("rows") or []
+            return False, []
 
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=3) as pool:
@@ -584,17 +591,20 @@ class ZjyClient:
             f_mooc = pool.submit(_fetch_mooc)
             f_zyk = pool.submit(_fetch_zyk)
             try:
-                spoc_courses = f_spoc.result()
+                spoc_ok, spoc_courses = f_spoc.result()
             except Exception:
-                spoc_courses = []
+                spoc_ok, spoc_courses = False, []
             try:
-                mooc_courses = f_mooc.result()
+                mooc_ok, mooc_courses = f_mooc.result()
             except Exception:
-                mooc_courses = []
+                mooc_ok, mooc_courses = False, []
             try:
-                zyk_rows = f_zyk.result()
+                zyk_ok, zyk_rows = f_zyk.result()
             except Exception:
-                zyk_rows = []
+                zyk_ok, zyk_rows = False, []
+
+        if not (spoc_ok or mooc_ok or zyk_ok):
+            raise RuntimeError("获取课程列表失败，请检查网络或重新登录")
 
         # 1. SPOC 课程
         for c in spoc_courses or []:
@@ -994,267 +1004,194 @@ class ZjyClient:
 
     def do_sign(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
                 sign_type: str, teach_id: str = "", gesture: str = "",
-                steps: Optional[list] = None) -> tuple:
-        """提交一次签到（进行中）。
-
-        - 二维码签到(sign_type==3):generateQrCode + verifyQrCode
-        - 普通/手势/拍照签到:查本人记录 → PUT(minimal) → PUT(full) → POST 兜底
-
-        :param steps: 可选，传入 list 后每一步的 (code, msg) 会被记进去，
-                      上层打一行「[签到] 记录=无 → POST=500(签到时间已结束！)」，
-                      用来定位到底是哪个接口拒的。
-        :return: (ok: bool, msg: str)
-        """
-        if str(sign_type) == "3":  # 二维码签到
+                steps: Optional[list] = None, allow_makeup: bool = False) -> tuple:
+        """提交进行中的签到（二维码走实时验码，其余走考勤记录提交）。"""
+        if str(sign_type) == "3":
             return self._sign_qr_code(sign_id, teach_id, steps)
-        return self._sign_normal(sign_id, class_id, course_id, course_info_id,
-                                 teach_id, gesture, steps)
+        return self._submit_sign_record(
+            sign_id, class_id, course_id, course_info_id, teach_id,
+            gesture, steps, is_ended=False, allow_makeup=allow_makeup,
+        )
 
     def do_sign_ended(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
                       sign_type: str, teach_id: str = "", gesture: str = "",
-                      steps: Optional[list] = None) -> tuple:
-        """已结束签到的提交逻辑:查本人记录 → 完整参数 PUT → 完整参数 POST。
+                      steps: Optional[list] = None, allow_makeup: bool = False) -> tuple:
+        """提交已结束的签到（仅 allow_makeup=True 时允许临时开窗补签）。"""
+        return self._submit_sign_record(
+            sign_id, class_id, course_id, course_info_id, teach_id,
+            gesture, steps, is_ended=True, allow_makeup=allow_makeup,
+        )
 
-        已结束的签到服务端不接受「只有 id」的最小 PUT，必须一次把课程、
-        课堂、手势一起带上。所以这里不再先发最小 PUT，直接发完整参数，
-        省掉一次注定被拒的请求。
-        """
+    @staticmethod
+    def _format_gesture_json(raw) -> str:
+        if isinstance(raw, list):
+            return json.dumps([int(x) for x in raw], separators=(",", ":"))
+        text = str(raw or "").strip()
+        if text.startswith("["):
+            try:
+                return json.dumps([int(x) for x in json.loads(text)], separators=(",", ":"))
+            except Exception:
+                return ""
+        return text
+
+    def _student_identity(self, my_record: Optional[dict] = None) -> dict:
+        info = self.user_info or {}
+        rec = my_record or {}
+        default_id = info.get("id") or info.get("userId") or self.stu_id or ""
+        return {
+            "studentId": str(rec.get("studentId") or default_id),
+            "studentName": rec.get("studentName") or info.get("nickName", ""),
+            "studentNo": rec.get("studentNo") or info.get("userName", ""),
+        }
+
+    def _submit_sign_record(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
+                            teach_id: str, gesture: str = "", steps: Optional[list] = None,
+                            is_ended: bool = False, allow_makeup: bool = False) -> tuple:
+        """普通/手势签到统一路径：查本人记录 → PUT 更新 → POST 兜底。"""
         steps = steps if steps is not None else []
-        records = self._fetch_sign_records(sign_id, class_id)
-        my_record = self._match_my_record(records)
-        steps.append("记录=%s" % (
-            ("有id" if my_record.get("id") else "有/无id") if my_record else "无"))
+        my_record = self._match_my_record(self._fetch_sign_records(sign_id, class_id))
+        steps.append("记录=%s" % (("有id" if my_record.get("id") else "有/无id") if my_record else "无"))
 
         if str((my_record or {}).get("signResultType", "")) == "1":
             return True, "已签到过"
 
         record_id = (my_record or {}).get("id") or ""
-        if not record_id and my_record:
-            # 命中了记录却拿不到 id：只按 signId 再查一次，尽量捞到带 id 的
-            # 正式考勤行。「更新已有记录」和「新建记录」是两条不同的服务端
-            # 校验，不能因为取不到 id 就直接放弃更新这条路。
-            steps.append("键=%s" % ",".join(sorted(my_record.keys()))[:200])
-            retry = self._refetch_record_with_id(sign_id)
-            if retry:
-                my_record = retry
-                record_id = retry.get("id") or ""
+        if my_record and not record_id:
+            retry_record = self._refetch_record_with_id(sign_id)
+            if retry_record:
+                my_record = retry_record
+                record_id = retry_record.get("id") or ""
                 steps.append("重查得id")
-        if record_id:
-            body = {
-                "id": record_id, "signId": sign_id, "signResultType": "1",
-                "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
-                "teachId": teach_id,
-                "studentId": my_record.get("studentId") or (str(self.stu_id) if self.stu_id else ""),
-                "studentName": my_record.get("studentName") or (self.user_info or {}).get("nickName", ""),
-                "studentNo": my_record.get("studentNo") or (self.user_info or {}).get("userName", ""),
-            }
-            if gesture:
-                body["gesture"] = gesture
-            res = self.api_put("spoc/courseFaceTeachSignStudent", body)
-            steps.append(_fat("PUT(全)", res))
-            if res and res.get("code") == 200:
-                return True, "签到成功"
-            if res and "重复签到" in str(res.get("msg", "")):
-                return True, "已签到过"
-            put_msg = res.get("msg", "") if res else "接口请求失败"
-            ok, msg = self._post_create_sign(sign_id, class_id, course_id, course_info_id,
-                                             teach_id, my_record, gesture, steps)
-            if ok:
-                return True, msg
-            return False, f"PUT失败: {put_msg}; POST失败: {msg}"
-
-        # 没有考勤记录:POST 创建
-        return self._post_create_sign(sign_id, class_id, course_id, course_info_id,
-                                      teach_id, my_record, gesture, steps)
-
-    # ── 签到内部方法 ──
-
-    def _sign_qr_code(self, sign_id: str, teach_id: str,
-                      steps: Optional[list] = None) -> tuple:
-        """二维码签到:获取二维码编号 → 验证。
-
-        优先从签到详情的 qrCode 字段读取(已结束签到也能获取最后二维码),
-        仅当详情无 qrCode 时才调用 generateQrCode(进行中的签到)。
-        """
-        steps = steps if steps is not None else []
-        qr_code_number = ""
-
-        # 1. 优先从签到详情读取 qrCode(已结束签到仍能获取)
-        #    注意:详情里的编号有两种放法——老的塞在 qrCode 这个 JSON 串里,
-        #    新的直接平铺成 qrCodeNumber(整数)。只认 qrCode 会漏掉后者,
-        #    于是一路掉到「时间戳兜底」,验码必然失败。
-        detail = self.api_get(f"spoc/courseFaceTeachSign/{sign_id}")
-        if detail and detail.get("data"):
-            dd = detail["data"]
-            if dd.get("qrCodeNumber"):
-                qr_code_number = str(dd["qrCodeNumber"])
-            qr_raw = dd.get("qrCode", "")
-            if qr_raw and not qr_code_number:
-                try:
-                    qr_obj = json.loads(qr_raw) if isinstance(qr_raw, str) else qr_raw
-                    qr_code_number = str(qr_obj.get("qrCodeNumber", ""))
-                except Exception:
-                    qr_code_number = str(qr_raw)
-
-        # 2. 详情无 qrCode 时,调用 generateQrCode(进行中的签到)
-        if not qr_code_number:
-            qr_r = self.api_get(f"spoc/courseFaceTeachSign/generateQrCode/{sign_id}")
-            if qr_r and qr_r.get("code") == 200 and qr_r.get("msg"):
-                try:
-                    qr_obj = json.loads(qr_r["msg"]) if isinstance(qr_r["msg"], str) else qr_r["msg"]
-                    qr_code_number = str(qr_obj.get("qrCodeNumber", ""))
-                except Exception:
-                    pass
-
-        # 3. 仍然失败,时间戳兜底(保留原逻辑)
-        if not qr_code_number:
-            qr_code_number = str(int(time.time() * 1000) - 1000 - int(sign_id[-4:]) % 1000)
-
-        result = self.api_get("spoc/courseFaceTeachSign/verifyQrCode", {
-            "id": sign_id, "qrCodeNumber": qr_code_number, "teachId": teach_id,
-        })
-        steps.append(_fat("验码", result))
-        if result and result.get("code") == 200:
-            return True, f"二维码签到成功(编号:{qr_code_number})"
-        if result and "重复签到" in str(result.get("msg", "")):
-            return True, "已签到过"
-        return False, result.get("msg", "验证二维码失败") if result else "接口请求失败"
-
-    def _sign_normal(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
-                     teach_id: str, gesture: str = "",
-                     steps: Optional[list] = None) -> tuple:
-        """普通/手势签到:查本人记录 → PUT → POST 兜底。
-
-        手势签到不先发"最小参数 PUT"：那一步只有 id/signId/signResultType，
-        不带 gesture，服务端要么拒，要么按无手势入账（看起来成功、实际作废）。
-        所以有手势时直接发完整参数。
-        """
-        records = self._fetch_sign_records(sign_id, class_id)
-        my_record = self._match_my_record(records)
-        steps = steps if steps is not None else []
-        steps.append("记录=%s" % ("有" if my_record else "无"))
-
-        if str((my_record or {}).get("signResultType", "")) == "1":
-            return True, "已签到过"
-
-        if not my_record:
-            return self._post_create_sign(sign_id, class_id, course_id, course_info_id,
-                                          teach_id, None, gesture, steps)
-
-        info = self.user_info or {}
-        record_id = my_record.get("id")
-        if not record_id:
-            # 同上：没有 id 就只能新建，新建是受时间窗严格校验的那条路，
-            # 先按 signId 重查一次争取拿到正式考勤行
-            retry = self._refetch_record_with_id(sign_id)
-            if retry:
-                my_record = retry
-                record_id = retry.get("id")
-                steps.append("重查得id")
-        real_student_no = my_record.get("studentNo") or info.get("userName", "")
-        real_student_name = my_record.get("studentName") or info.get("nickName", "")
-        real_student_id = my_record.get("studentId") or (str(self.stu_id) if self.stu_id else "")
 
         if not record_id:
-            return self._post_create_sign(sign_id, class_id, course_id, course_info_id,
-                                          teach_id, my_record, gesture, steps)
+            return self._post_create_sign(
+                sign_id, class_id, course_id, course_info_id, teach_id,
+                my_record, gesture, steps, allow_makeup=allow_makeup,
+            )
 
         full_body = {
             "id": record_id, "signId": sign_id, "signResultType": "1",
             "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
-            "teachId": teach_id,
-            "studentId": real_student_id, "studentName": real_student_name, "studentNo": real_student_no,
+            "teachId": teach_id, **self._student_identity(my_record),
         }
         if gesture:
             full_body["gesture"] = gesture
-
-        put_msg = ""
-        # 有手势时先发完整参数（最小参数不带 gesture，发出去要么被拒、要么按
-        # 无手势入账）；没有手势时维持原来的"先最小、再完整"。两种顺序都留另一条
-        # 作为兜底，最后统一回退 POST。
         minimal_body = {"id": record_id, "signId": sign_id, "signResultType": "1"}
-        for body in ([full_body, minimal_body] if gesture else [minimal_body, full_body]):
-            result = self.api_put("spoc/courseFaceTeachSignStudent", body)
-            steps.append(_fat("PUT(全)" if body is full_body else "PUT(简)", result))
-            if result and result.get("code") == 200:
-                return True, "签到成功"
-            if result and "重复签到" in str(result.get("msg", "")):
-                return True, "已签到过"
-            put_msg = (result.get("msg", "") if result else "接口请求失败") or put_msg
 
-        # PUT都失败,回退POST
-        ok, msg = self._post_create_sign(sign_id, class_id, course_id, course_info_id,
-                                         teach_id, my_record, gesture, steps)
-        if ok:
-            return True, msg
-        return False, f"PUT失败: {put_msg}; POST失败: {msg}"
+        if is_ended:
+            put_candidates = [full_body]
+        else:
+            put_candidates = [full_body, minimal_body] if gesture else [minimal_body, full_body]
+
+        put_err = ""
+        for body in put_candidates:
+            res = self.api_put("spoc/courseFaceTeachSignStudent", body)
+            steps.append(_fat("PUT(全)" if body is full_body else "PUT(简)", res))
+            if res and res.get("code") == 200:
+                return True, "签到成功"
+            if res and "重复签到" in str(res.get("msg", "")):
+                return True, "已签到过"
+            put_err = (res.get("msg", "") if res else "接口请求失败") or put_err
+
+        ok, post_msg = self._post_create_sign(
+            sign_id, class_id, course_id, course_info_id, teach_id,
+            my_record, gesture, steps, allow_makeup=allow_makeup,
+        )
+        return (True, post_msg) if ok else (False, f"PUT失败: {put_err}; POST失败: {post_msg}")
+
+    @staticmethod
+    def _extract_qr_number(resp) -> str:
+        if not isinstance(resp, dict):
+            return ""
+        for key in ("msg", "data", "qrCode"):
+            val = resp.get(key)
+            if isinstance(val, dict) and val.get("qrCodeNumber"):
+                return str(val["qrCodeNumber"])
+            if isinstance(val, str) and val.strip().startswith("{"):
+                try:
+                    parsed = json.loads(val)
+                    if isinstance(parsed, dict) and parsed.get("qrCodeNumber"):
+                        return str(parsed["qrCodeNumber"])
+                except Exception:
+                    pass
+        return str(resp["qrCodeNumber"]) if resp.get("qrCodeNumber") else ""
+
+    def _sign_qr_code(self, sign_id: str, teach_id: str,
+                      steps: Optional[list] = None) -> tuple:
+        """二维码签到：优先取实时动态码，再回退详情静态码，最后时间戳兜底。"""
+        steps = steps if steps is not None else []
+        qr_params = {"teachId": teach_id} if teach_id else None
+        live_resp = self.api_get(f"spoc/courseFaceTeachSign/generateQrCode/{sign_id}", qr_params)
+        qr_number = self._extract_qr_number(live_resp) if (live_resp and live_resp.get("code") == 200) else ""
+
+        if not qr_number:
+            detail_data = (self.api_get(f"spoc/courseFaceTeachSign/{sign_id}") or {}).get("data") or {}
+            qr_number = self._extract_qr_number(detail_data)
+            if not qr_number:
+                raw_qr = str(detail_data.get("qrCode") or "").strip()
+                if raw_qr and not raw_qr.startswith("{"):
+                    qr_number = raw_qr
+
+        if not qr_number:
+            tail = str(sign_id)[-4:]
+            offset = int(tail) % 1000 if tail.isdigit() else sum(ord(ch) for ch in tail) % 1000
+            qr_number = str(int(time.time() * 1000) - 1000 - offset)
+
+        verify_resp = self.api_get("spoc/courseFaceTeachSign/verifyQrCode", {
+            "id": sign_id, "qrCodeNumber": qr_number, "teachId": teach_id,
+        })
+        steps.append(_fat("验码", verify_resp))
+        if verify_resp and verify_resp.get("code") == 200:
+            return True, f"二维码签到成功(编号:{qr_number})"
+        if verify_resp and "重复签到" in str(verify_resp.get("msg", "")):
+            return True, "已签到过"
+        return False, verify_resp.get("msg", "验证二维码失败") if verify_resp else "接口请求失败"
 
     def _fetch_sign_records(self, sign_id: str, class_id: str) -> list:
-        """查询某签到活动的所有学生签到记录。"""
+        """合并已签与未签接口，返回去重后的考勤记录。"""
         records = []
-        for api in ["spoc/courseFaceTeachSignStudent/page/listAll",
-                    "spoc/courseFaceTeachSignStudent/list",
-                    "spoc/courseFaceTeachSignStudent/page/notSign"]:
+        for api_path in ("spoc/courseFaceTeachSignStudent/page/listAll",
+                         "spoc/courseFaceTeachSignStudent/list",
+                         "spoc/courseFaceTeachSignStudent/page/notSign"):
             try:
-                data = self.api_get(api, {
-                    "signId": sign_id, "classId": class_id,
-                    "pageNum": "1", "pageSize": "1000",
+                resp = self.api_get(api_path, {
+                    "signId": sign_id, "classId": class_id, "pageNum": "1", "pageSize": "1000",
                 })
-                rows = self.extract_rows(data)
-                if rows:
-                    records.extend(rows)
-            except Exception as e:
-                log(f"查询签到记录异常({api}): {e}", "ERROR")
-        # 去重
-        seen_ids = set()
-        unique = []
-        for r in records:
-            rid = r.get("id") or r.get("studentId")
-            if rid not in seen_ids:
-                seen_ids.add(rid)
-                unique.append(r)
+                records.extend(self.extract_rows(resp))
+            except Exception as exc:
+                log(f"查询签到记录异常({api_path}): {exc}", "ERROR")
+
+        seen_keys, unique = set(), []
+        for rec in records:
+            key = rec.get("id") or rec.get("studentId")
+            if key not in seen_keys:
+                seen_keys.add(key)
+                unique.append(rec)
         return unique
 
     def _match_my_record(self, records: list) -> Optional[dict]:
-        """从签到记录中匹配当前用户的记录。
-
-        同一名学生可能同时出现在 page/listAll、list、page/notSign 三个返回里：
-        listAll 的行带 id（能 PUT 更新已有考勤），notSign 的行常常只有
-        studentId 没有 id（只能 POST 新建）。所以不能"取第一个命中的"，
-        否则会放着已有记录不更新、去新建一条，被服务端的「签到时间已结束」
-        挡回来——而更新已有记录走的是另一套校验，很可能能过。
-
-        排序：带 id 优先 > studentId 命中 > 姓名命中 > 学号命中。
-        """
-        my_name = self.user_info.get("nickName", "") if self.user_info else ""
-        my_no = self.user_info.get("userName", "") if self.user_info else ""
-        stu_id = (self.user_info.get("id") or self.user_info.get("userId") or self.stu_id) if self.user_info else self.stu_id
-
-        best, best_score = None, 0
-        for r in records:
-            hit_stu = bool(stu_id) and str(stu_id) == str(r.get("studentId"))
-            hit_name = bool(my_name) and my_name == r.get("studentName", "")
-            hit_no = bool(my_no) and my_no == r.get("studentNo", "")
-            if not (hit_stu or hit_name or hit_no):
+        """匹配本人考勤记录：优先带 id 的正式行（支持 PUT 更新）。"""
+        identity = self._student_identity()
+        best_rec, best_score = None, 0
+        for rec in records:
+            hit_id = bool(identity["studentId"]) and identity["studentId"] == str(rec.get("studentId"))
+            hit_name = bool(identity["studentName"]) and identity["studentName"] == rec.get("studentName", "")
+            hit_no = bool(identity["studentNo"]) and identity["studentNo"] == rec.get("studentNo", "")
+            if not (hit_id or hit_name or hit_no):
                 continue
-            score = (4 if r.get("id") else 0) + (2 if hit_stu else 0) + (1 if hit_name else 0) + (1 if hit_no else 0)
+            score = (4 if rec.get("id") else 0) + (2 if hit_id else 0) + int(hit_name) + int(hit_no)
             if score > best_score:
-                best, best_score = r, score
-        return best
+                best_rec, best_score = rec, score
+        return best_rec
 
     def _refetch_record_with_id(self, sign_id: str) -> Optional[dict]:
-        """记录命中但没有 id 时，换一组参数再要一次 listAll。
-
-        有些场景下带 classId 过滤会少返回字段或是命中未签表，去掉过滤、
-        只按 signId 查一次，通常能拿到带 id 的正式考勤行。
-        """
+        """去掉 classId 过滤重查 listAll，争取拿到带 id 的考勤行。"""
         for params in ({"signId": sign_id, "pageNum": "1", "pageSize": "500"},
                        {"signId": sign_id, "pageNum": "1", "pageSize": "2000", "classId": ""}):
             try:
-                data = self.api_get("spoc/courseFaceTeachSignStudent/page/listAll", params)
-                rows = self.extract_rows(data) or []
-            except Exception as e:
-                log(f"重查签到记录异常: {e}", "WARNING")
+                rows = self.extract_rows(self.api_get("spoc/courseFaceTeachSignStudent/page/listAll", params))
+            except Exception as exc:
+                log(f"重查签到记录异常: {exc}", "WARNING")
                 continue
             rec = self._match_my_record(rows)
             if rec and rec.get("id"):
@@ -1263,147 +1200,107 @@ class ZjyClient:
 
     def _post_create_sign(self, sign_id: str, class_id: str, course_id: str, course_info_id: str,
                            teach_id: str, my_record: Optional[dict] = None,
-                           gesture: str = "", steps: Optional[list] = None) -> tuple:
-        """POST 创建签到记录(兜底方案)。"""
-        my_name = self.user_info.get("nickName", "") if self.user_info else ""
-        my_no = self.user_info.get("userName", "") if self.user_info else ""
-        stu_id = (self.user_info.get("id") or self.user_info.get("userId") or self.stu_id) if self.user_info else self.stu_id
-
-        if my_record:
-            real_student_no = my_record.get("studentNo") or my_no
-            real_student_name = my_record.get("studentName") or my_name
-            real_student_id = my_record.get("studentId") or (str(stu_id) if stu_id else "")
-        else:
-            real_student_no = my_no
-            real_student_name = my_name
-            real_student_id = str(stu_id) if stu_id else ""
-
+                           gesture: str = "", steps: Optional[list] = None,
+                           allow_makeup: bool = False) -> tuple:
+        """POST 创建签到记录；仅 allow_makeup=True 时允许临时开窗补签。"""
         post_body = {
             "classId": class_id, "courseId": course_id, "courseInfoId": course_info_id,
             "signId": sign_id, "signResultType": "1", "teachId": teach_id,
-            "studentId": real_student_id, "studentName": real_student_name, "studentNo": real_student_no,
+            **self._student_identity(my_record),
         }
-        # 手势签到必须把服务端下发的 0-based 序列带回去，缺了就会被判签到失败
         if gesture:
             post_body["gesture"] = gesture
-        result = self.api_post("spoc/courseFaceTeachSignStudent", post_body)
+        resp = self.api_post("spoc/courseFaceTeachSignStudent", post_body)
         if steps is not None:
-            steps.append(_fat("POST", result))
-        if result and result.get("code") == 200:
-            # 服务端会「静默成功」：回 200 但什么都没写（实测手势签缺 gesture 时
-            # 就是这样）。不回查的话界面会提示成功，考勤却还是缺的。
+            steps.append(_fat("POST", resp))
+        if resp and resp.get("code") == 200:
             if self._confirm_signed(sign_id, class_id):
                 return True, "签到成功"
             if steps is not None:
                 steps.append("200但查无记录")
             return False, "服务端返回成功，但没查到考勤记录"
-        if result and "重复签到" in str(result.get("msg", "")):
+        if resp and "重复签到" in str(resp.get("msg", "")):
             return True, "已签到过"
 
-        # 已结束的签到只剩这一条路：服务端的时间校验只认签到自身的 endTime，
-        # 不看 state（实测：改完 endTime 后 state 仍是 2，POST 照样放行）。
-        # 所以临时把截止时间推到未来，建完记录立刻改回去。
-        if result and "已结束" in str(result.get("msg", "")):
-            # 手势签到缺轨迹时同样会「静默成功」，补签前先把轨迹补上
+        # 仅显式补签允许临时修改 endTime，并在 finally 中恢复原值
+        if allow_makeup and resp and "已结束" in str(resp.get("msg", "")):
             if not gesture:
                 try:
-                    dd = (self.api_get(
-                        f"spoc/courseFaceTeachSign/{sign_id}").get("data") or {})
-                    if str(dd.get("signType")) == "2" and dd.get("gesture"):
-                        gesture = str(dd["gesture"])
-                        post_body["gesture"] = gesture
+                    detail = (self.api_get(f"spoc/courseFaceTeachSign/{sign_id}") or {}).get("data") or {}
+                    if str(detail.get("signType")) == "2" and detail.get("gesture"):
+                        post_body["gesture"] = self._format_gesture_json(detail["gesture"])
                         if steps is not None:
                             steps.append("补手势")
                 except Exception:
                     pass
-            # 开窗前必须先确认「确实没有我的记录」：已经签过的人 POST 一样会
-            # 被「签到时间已结束」挡回来（记录查询有时只命中未签表），
-            # 如果这时也开窗，等于白送全班一分钟的签到机会。
             try:
-                mine = self._match_my_record(
-                    self._fetch_sign_records(sign_id, class_id))
+                latest_mine = self._match_my_record(self._fetch_sign_records(sign_id, class_id))
             except Exception:
-                mine = None
-            if str((mine or {}).get("signResultType", "")) == "1":
+                latest_mine = None
+            if str((latest_mine or {}).get("signResultType", "")) == "1":
                 if steps is not None:
                     steps.append("复核=已签到,不开窗")
                 return True, "已签到过"
+
             orig_end = self._open_sign_window(sign_id, steps)
             if orig_end:
                 try:
-                    result = self.api_post("spoc/courseFaceTeachSignStudent", post_body)
+                    resp = self.api_post("spoc/courseFaceTeachSignStudent", post_body)
                     if steps is not None:
-                        steps.append(_fat("POST(开窗)", result))
+                        steps.append(_fat("POST(开窗)", resp))
                 finally:
                     restored = self._restore_sign_window(sign_id, orig_end)
                     if steps is not None:
                         steps.append("窗口恢复=%s" % ("成功" if restored else "失败!请手动检查"))
                     if not restored:
-                        # 窗口没恢复=这条签到还停在"进行中"，必须让人看到
-                        log("补签窗口恢复失败 signId=%s，原 endTime=%s，请手动核对"
-                            % (sign_id, orig_end), "ERROR")
-                if result and result.get("code") == 200:
+                        log("补签窗口恢复失败 signId=%s，原 endTime=%s，请手动核对" % (sign_id, orig_end), "ERROR")
+                if resp and resp.get("code") == 200:
                     if self._confirm_signed(sign_id, class_id):
                         return True, "补签成功"
                     if steps is not None:
                         steps.append("200但查无记录")
                     return False, "补签被接受但没有落库(手势轨迹可能不对)，请刷新确认"
-                if result and "重复签到" in str(result.get("msg", "")):
+                if resp and "重复签到" in str(resp.get("msg", "")):
                     return True, "已签到过"
 
-        return False, result.get("msg", "请求失败") if result else "接口请求失败"
+        return False, resp.get("msg", "请求失败") if resp else "接口请求失败"
 
     def _confirm_signed(self, sign_id: str, class_id: str, tries: int = 3) -> bool:
-        """回查本人记录，确认这条签到真的写进去了。
-
-        服务端对「能接受但写不进去」的请求照样返回 200，所以写操作不能只看
-        响应码。间隔 1 秒重试几次，避开刚写完的瞬时不可见。
-        """
-        for i in range(max(1, tries)):
+        """回查考勤列表，防止服务端静默返回 200 但未落库。"""
+        for idx in range(max(1, tries)):
             try:
-                mine = self._match_my_record(
-                    self._fetch_sign_records(sign_id, class_id))
+                mine = self._match_my_record(self._fetch_sign_records(sign_id, class_id))
                 if str((mine or {}).get("signResultType", "")) == "1":
                     return True
             except Exception:
                 pass
-            if i + 1 < tries:
+            if idx + 1 < tries:
                 time.sleep(1.0)
         return False
 
-    def _open_sign_window(self, sign_id: str, steps: Optional[list] = None,
-                          seconds: int = 60) -> str:
-        """把签到的 endTime 临时推到未来，返回原始值（拿不到原值就返回空，不开窗）。
-
-        拿不到原 endTime 时绝不能改：那样会留下一个无法复原的截止时间。
-        :return: 原始 endTime 字符串；失败返回 ""
-        """
+    def _open_sign_window(self, sign_id: str, steps: Optional[list] = None, seconds: int = 60) -> str:
+        """临时延后 endTime 供补签，拿不到原值则不开窗。"""
         try:
-            detail = self.api_get(f"spoc/courseFaceTeachSign/{sign_id}")
-            dd = (detail or {}).get("data") or {}
-            orig_end = str(dd.get("endTime") or "")
+            detail = (self.api_get(f"spoc/courseFaceTeachSign/{sign_id}") or {}).get("data") or {}
+            orig_end = str(detail.get("endTime") or "")
             if not orig_end:
                 if steps is not None:
                     steps.append("开窗失败(无原 endTime)")
                 return ""
-            new_end = time.strftime("%Y-%m-%d %H:%M:%S",
-                                    time.localtime(time.time() + seconds))
-            res = self.api_put("spoc/courseFaceTeachSign",
-                               {"id": sign_id, "endTime": new_end})
+            temp_end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() + seconds))
+            res = self.api_put("spoc/courseFaceTeachSign", {"id": sign_id, "endTime": temp_end})
             ok = bool(res and res.get("code") == 200)
             if steps is not None:
-                steps.append("开窗=%s→%s" % (new_end[11:19], "成功" if ok else _fat("PUT", res)))
+                steps.append("开窗=%s→%s" % (temp_end[11:19], "成功" if ok else _fat("PUT", res)))
             return orig_end if ok else ""
-        except Exception as e:
+        except Exception as exc:
             if steps is not None:
-                steps.append("开窗异常:%s" % str(e)[:40])
+                steps.append("开窗异常:%s" % str(exc)[:40])
             return ""
 
     def _restore_sign_window(self, sign_id: str, orig_end: str) -> bool:
-        """把 endTime 改回原值。失败返回 False，调用方要把它写进日志。"""
         try:
-            res = self.api_put("spoc/courseFaceTeachSign",
-                               {"id": sign_id, "endTime": orig_end})
+            res = self.api_put("spoc/courseFaceTeachSign", {"id": sign_id, "endTime": orig_end})
             return bool(res and res.get("code") == 200)
         except Exception:
             return False
@@ -2122,26 +2019,22 @@ class ZjyClient:
 
     def _enter_exam_and_get_answers(self, exam_id: str, class_id: str,
                                      course_info_id: str, course_id: str):
-        """进入考试/作业获取真正 taskId,再拉取答案。"""
+        """进入考试/作业获取真正 taskId,再拉取答案（按请求覆写头，不修改共享 session.headers）。"""
         try:
-            _orig_ua = self.session.headers.get("User-Agent", "")
-            _orig_platform = self.session.headers.get("platform-type", "")
-            _mh = {}
-            for hk in ["log-equipment-app-version", "log-equipment-model", "log-equipment-api-version", "log-equipment"]:
-                _mh[hk] = self.session.headers.pop(hk, None)
-            self.session.headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-            self.session.headers["platform-type"] = "windows"
+            win_headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "platform-type": "windows",
+                "log-equipment-app-version": None,
+                "log-equipment-model": None,
+                "log-equipment-api-version": None,
+                "log-equipment": None,
+            }
 
             enter_resp = self.api_post("spoc/exam/loadExamPaper", {
                 "device": "1", "id": exam_id, "resitId": None, "classId": class_id,
-            })
+            }, headers=win_headers)
             _use_release = True
             if not enter_resp or enter_resp.get("code") != 200 or not enter_resp.get("data"):
-                self.session.headers["User-Agent"] = "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36"
-                self.session.headers["platform-type"] = "android"
-                for hk, hv in _mh.items():
-                    if hv is not None:
-                        self.session.headers[hk] = hv
                 enter_resp = self.api_post("spoc/file/exam/detail/with/student", {
                     "examId": exam_id, "classId": class_id, "device": "2", "groupId": "0",
                 })
@@ -2172,16 +2065,10 @@ class ZjyClient:
                         try:
                             self.api_post("spoc/exam/releaseSession", {
                                 "examId": exam_id, "classId": class_id, "taskId": enter_task_id,
-                            })
+                            }, headers=win_headers)
                         except Exception:
                             pass
 
-            self.session.headers["User-Agent"] = _orig_ua
-            if _orig_platform:
-                self.session.headers["platform-type"] = _orig_platform
-            for hk, hv in _mh.items():
-                if hv is not None:
-                    self.session.headers[hk] = hv
             return qs
         except Exception as ex:
             log(f"[答案调试] 进入考试异常: {ex}", "DEBUG")

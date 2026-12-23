@@ -213,88 +213,109 @@ def _judge_flag(v):
     return None
 
 
+def _match_options(raw_answer):
+    """解析匹配题（typeId=7）的候选答案列表。"""
+    candidates = raw_answer
+    if isinstance(candidates, str):
+        try:
+            candidates = json.loads(candidates)
+        except Exception:
+            candidates = []
+    if isinstance(candidates, dict):
+        candidates = candidates.get("right") or []
+    if not isinstance(candidates, list):
+        return []
+    items = [item for item in candidates if isinstance(item, dict)]
+    try:
+        items.sort(key=lambda item: int(item.get("SortOrder") or 0))
+    except Exception:
+        pass
+    return [{
+        "label": chr(65 + idx) if idx < 26 else str(idx),
+        "text": str(item.get("optionAnswerContent") or ""),
+        "sort": str(item.get("SortOrder")),
+    } for idx, item in enumerate(items)]
+
+
 def get_test_detail(client, class_id, course_id, course_info_id, exam_id):
-    """单次课前测验：题目、标准答案、我的作答（已作答时）。只读。"""
+    """单次课前测验详情：题目、标准答案、本人作答（只读）。"""
     exam_id = str(exam_id or "").strip()
     info = (client.api_get_web("spoc/test/info", {
         "id": exam_id, "classId": class_id}, timeout=15) or {}).get("data") or {}
     if not info:
         raise RuntimeError("测验不存在或已删除")
 
-    lr = client.api_get_web("spoc/test/list", {
+    list_resp = client.api_get_web("spoc/test/list", {
         "examId": exam_id, "classId": class_id, "pageNum": 1, "pageSize": 20}, timeout=15) or {}
-    recs = lr.get("data") if isinstance(lr.get("data"), list) else []
-    recs = [x for x in recs if isinstance(x, dict)]
-    rec = recs[0] if recs else {}
+    records = [x for x in (list_resp.get("data") or []) if isinstance(x, dict)] if isinstance(list_resp.get("data"), list) else []
+    latest_record = records[0] if records else {}
 
-    # 标准答案：无作答记录也能读（实测只读、不产生记录）
-    pr = client.api_get_web("spoc/test/paper", {
+    paper_resp = client.api_get_web("spoc/test/paper", {
         "id": exam_id, "classId": class_id}, timeout=20) or {}
-    pdata = pr.get("data") or {}
-    questions = pdata.get("questions") or []
+    questions = (paper_resp.get("data") or {}).get("questions") or []
 
-    # 我的作答与得分：viewNew 按 questionId 对齐
     views = {}
-    if rec:
-        vr = client.api_get_web("spoc/test/viewNew", {
+    if latest_record:
+        view_resp = client.api_get_web("spoc/test/viewNew", {
             "examId": exam_id, "classId": class_id,
-            "taskId": str(rec.get("id") or ""), "groupId": str(rec.get("groupId") or ""),
+            "taskId": str(latest_record.get("id") or ""),
+            "groupId": str(latest_record.get("groupId") or ""),
         }, timeout=20) or {}
-        for v in (vr.get("data") or []):
-            if isinstance(v, dict) and v.get("questionId"):
-                views[str(v.get("questionId"))] = v
+        for item in (view_resp.get("data") or []):
+            if isinstance(item, dict) and item.get("questionId"):
+                views[str(item["questionId"])] = item
 
-    out_q = []
-    for qi, q in enumerate(questions):
-        if not isinstance(q, dict):
+    out_questions = []
+    for idx, question in enumerate(questions):
+        if not isinstance(question, dict):
             continue
-        tid = str(q.get("typeId") or "")
-        opts = []
-        for oi, o in enumerate(_sorted_opts(q.get("dataJson"))):
-            opts.append({"label": chr(65 + oi) if oi < 26 else str(oi),
-                         "text": str(o.get("Content") or "")})
-        ans_text = "" if q.get("answer") is None else str(q.get("answer"))
-        v = views.get(str(q.get("questionId") or "")) or {}
-        rec_ans = "" if v.get("stuAnswer") is None else str(v.get("stuAnswer"))
-        out_q.append({
-            "no": qi + 1,
-            "typeId": tid,
-            "title": str(q.get("title") or ""),
-            "options": opts,
-            "answer": ans_text,
-            "recordAnswer": rec_ans,
-            "isRight": _judge_flag(v.get("isRight")) if v else None,
-            "score": v.get("score") if v else None,
+        type_id = str(question.get("typeId") or "")
+        if type_id == "7":
+            options = _match_options(question.get("answer"))
+            answer_text = _match_answer(question)
+        else:
+            options = [{
+                "label": chr(65 + opt_idx) if opt_idx < 26 else str(opt_idx),
+                "text": str(opt.get("Content") or ""),
+            } for opt_idx, opt in enumerate(_sorted_opts(question.get("dataJson")))]
+            answer_text = "" if question.get("answer") is None else str(question.get("answer"))
+
+        view = views.get(str(question.get("questionId") or "")) or {}
+        out_questions.append({
+            "no": idx + 1,
+            "typeId": type_id,
+            "title": str(question.get("title") or ""),
+            "options": options,
+            "answer": answer_text,
+            "recordAnswer": "" if view.get("stuAnswer") is None else str(view.get("stuAnswer")),
+            "isRight": _judge_flag(view.get("isRight")) if view else None,
+            "score": view.get("score") if view else None,
         })
 
-    start = str(info.get("startTime") or "")
-    end = str(info.get("endTime") or "")
-    state = _quiz_state(recs)
-    window_open = _in_window(start, end)
+    start_time = str(info.get("startTime") or "")
+    end_time = str(info.get("endTime") or "")
     try:
-        freq = int(info.get("frequency") or 0)
-        answered = int(info.get("answerCount") or 0)
+        frequency = int(info.get("frequency") or 0)
     except Exception:
-        freq, answered = 0, 0
+        frequency = 0
     return {
         "exam": {
             "id": exam_id,
             "title": str(info.get("name") or ""),
             "totalScore": str(info.get("totalScore") or ""),
-            "startTime": start,
-            "endTime": end,
-            "state": state,
-            "score": (str(rec.get("score")) if rec.get("score") is not None else ""),
-            "submitTime": str(rec.get("submitTime") or ""),
-            "examTime": rec.get("examTime"),
+            "startTime": start_time,
+            "endTime": end_time,
+            "state": _quiz_state(records),
+            "score": str(latest_record.get("score")) if latest_record.get("score") is not None else "",
+            "submitTime": str(latest_record.get("submitTime") or ""),
+            "examTime": latest_record.get("examTime"),
             "submitCnt": info.get("answerCount"),
-            "frequency": freq,
-            "hasAnswer": any(bool(x["answer"]) for x in out_q),
-            "windowOpen": window_open,
-            # 已作答的也可以重新作答（平台会新增一条记录并显示最新成绩）
+            "frequency": frequency,
+            "hasAnswer": any(bool(q["answer"]) for q in out_questions),
+            "windowOpen": _in_window(start_time, end_time),
             "canSubmit": True,
         },
-        "questions": out_q,
+        "questions": out_questions,
     }
 
 
@@ -448,7 +469,7 @@ def _test_window_open(client, class_id, course_id, exam_id, teach_id="",
                       if isinstance(q, dict)]
         ok_q = qids_after == qids_before
     if not ok_time or not ok_q:
-        log("[测验] 开放时间窗后校验不通过，立即关闭", "WARN")
+        log("[测验] 开放时间窗后校验不通过，立即关闭", "WARNING")
         _test_window_restore(client, exam_id, orig)
         return None
     return orig
@@ -584,7 +605,7 @@ def submit_test(client, class_id, course_id, course_info_id, exam_id, title="",
         if win:
             restored = _test_window_restore(client, exam_id, win)
             if not restored:
-                log("[测验] 时间窗未能关闭：%s" % exam_id, "WARN")
+                log("[测验] 时间窗未能关闭：%s" % exam_id, "WARNING")
     if ok:
         if not restored:
             msg = msg + "（注意：测验时间窗未能关闭，仍处于开放状态）"

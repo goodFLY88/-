@@ -596,6 +596,8 @@ def _mooc_fast_concurrent(client: ZjyClient, mooc_record: dict, heartbeat_count:
     ok_count = 0
     _batch_size = 100
     for _batch_start in range(0, len(payloads), _batch_size):
+        if stop_requested():
+            break
         _batch = payloads[_batch_start:_batch_start + _batch_size]
         with ThreadPoolExecutor(max_workers=10) as executor:
             futures = {executor.submit(_submit, p): p for p in _batch}
@@ -637,6 +639,8 @@ def _submit_resource_heartbeat(client: ZjyClient, nickname: str, cell: dict,
 
     ok_count = 0
     for _ in range(hb_count):
+        if stop_requested():
+            break
         try:
             r = client.zyk_submit_heartbeat(
                 course_id, course_info_id, cell_id,
@@ -682,24 +686,18 @@ def _submit_spoc_heartbeat(client: ZjyClient, nickname: str, cell: dict,
 
     if is_image:
         hb_count = 5
-        _img_count = 1
-        record_proto = {
-            "actualNum": _img_count, "classId": class_id, "courseInfoId": course_info_id,
-            "id": "", "lastNum": _img_count, "params": {},
-            "resourceTotalNum": _img_count, "sourceId": cell_id, "speed": 100.0,
-            "studentId": client.stu_id, "studyTime": total_time, "totalNum": _img_count,
-        }
+        progress_num = 1
     else:
-        # 进度按页数算：有真实页数就填满页数，没有才退回时长
-        _pages = int(cell.get("_pages") or 0)
-        _num = _pages if _pages > 0 else total_time
-        hb_count = min(max(1, total_time), 2000)
-        record_proto = {
-            "actualNum": _num, "classId": class_id, "courseInfoId": course_info_id,
-            "id": "", "lastNum": _num, "params": {},
-            "resourceTotalNum": _num, "sourceId": cell_id, "speed": 100.0,
-            "studentId": client.stu_id, "studyTime": total_time, "totalNum": _num,
-        }
+        page_count = int(cell.get("_pages") or 0)
+        progress_num = page_count if page_count > 0 else total_time
+        hb_count = min(max(1, (total_time + 9) // 10), 200)
+
+    record_proto = {
+        "actualNum": progress_num, "classId": class_id, "courseInfoId": course_info_id,
+        "id": "", "lastNum": progress_num, "params": {},
+        "resourceTotalNum": progress_num, "sourceId": cell_id, "speed": 100.0,
+        "studentId": client.stu_id, "studyTime": total_time, "totalNum": progress_num,
+    }
 
     if simulate_real:
         return _spoc_simulate_real(client, record_proto, hb_count, total_time,
@@ -714,13 +712,15 @@ def _spoc_simulate_real(client: ZjyClient, record_proto: dict, hb_count: int,
     """SPOC 模拟真实模式:逐条发送,间隔8-15秒。"""
     ok_count = 0
     for hb_idx in range(hb_count):
+        if stop_requested():
+            break
         hb = dict(record_proto)
         hb["id"] = str(uuid.uuid4()).upper()
         _progress_num = 1 if is_image else record_proto.get("actualNum", total_time)
         if hb_idx == hb_count - 1:
             hb["studyTime"] = total_time
         else:
-            hb["studyTime"] = (hb_idx + 1) * 10
+            hb["studyTime"] = min(total_time, (hb_idx + 1) * 10)
         hb["actualNum"] = _progress_num
         hb["lastNum"] = _progress_num
 
@@ -739,8 +739,8 @@ def _spoc_simulate_real(client: ZjyClient, record_proto: dict, hb_count: int,
                 break
         except Exception:
             break
-        if hb_idx < hb_count - 1:
-            _sleep(random.uniform(8, 15))
+        if hb_idx < hb_count - 1 and _sleep(random.uniform(8, 15)):
+            break
     return ok_count > 0
 
 

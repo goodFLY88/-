@@ -16,63 +16,69 @@ _LEVEL_COLORS = {
 }
 _RESET = "\033[0m"
 
-# 落盘日志文件；CLI 下不设置，只在 App 里由 setup_file_log() 打开。
-# 息屏后进程被系统杀掉时，内存里的日志会一起消失，必须留一份在磁盘上。
 LOG_FILE: Optional[str] = None
+_LOG_DIR: Optional[str] = None
+_LOG_DATE: str = ""
 LOG_KEEP_DAYS = 3
 
 
-def setup_file_log(log_dir: str, keep_days: int = LOG_KEEP_DAYS) -> Optional[str]:
-    """打开按天切分的日志文件，并清掉超过 keep_days 的旧文件。
+def _prune_old_logs(log_dir: str, keep_days: int) -> None:
+    cutoff = time.time() - keep_days * 86400
+    for name in os.listdir(log_dir):
+        if not (name.startswith("app-") and name.endswith(".log")):
+            continue
+        file_path = os.path.join(log_dir, name)
+        try:
+            if os.path.getmtime(file_path) < cutoff:
+                os.remove(file_path)
+        except Exception:
+            pass
 
-    返回当前日志路径；目录不可写时返回 None（日志退回只打印，不影响业务）。
-    """
-    global LOG_FILE
+
+def setup_file_log(log_dir: str, keep_days: int = LOG_KEEP_DAYS) -> Optional[str]:
+    """初始化按天切分的日志文件，目录不可写时返回 None。"""
+    global LOG_FILE, _LOG_DIR, _LOG_DATE, LOG_KEEP_DAYS
     try:
         os.makedirs(log_dir, exist_ok=True)
-        cutoff = time.time() - keep_days * 86400
-        for name in os.listdir(log_dir):
-            if not (name.startswith("app-") and name.endswith(".log")):
-                continue
-            p = os.path.join(log_dir, name)
-            try:
-                if os.path.getmtime(p) < cutoff:
-                    os.remove(p)
-            except Exception:
-                pass
-        LOG_FILE = os.path.join(log_dir, "app-%s.log" % time.strftime("%Y-%m-%d"))
+        LOG_KEEP_DAYS = keep_days
+        _LOG_DIR = log_dir
+        _prune_old_logs(log_dir, keep_days)
+        _LOG_DATE = time.strftime("%Y-%m-%d")
+        LOG_FILE = os.path.join(log_dir, "app-%s.log" % _LOG_DATE)
         return LOG_FILE
     except Exception:
         LOG_FILE = None
+        _LOG_DIR = None
+        _LOG_DATE = ""
         return None
 
 
 def _write_file(level: str, msg: str) -> None:
+    global LOG_FILE, _LOG_DATE
     if not LOG_FILE:
         return
     try:
-        line = "%s [%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                 level, msg)
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(line)
+        now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        if _LOG_DIR and today != _LOG_DATE:
+            _LOG_DATE = today
+            LOG_FILE = os.path.join(_LOG_DIR, "app-%s.log" % today)
+            try:
+                _prune_old_logs(_LOG_DIR, LOG_KEEP_DAYS)
+            except Exception:
+                pass
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write("%s [%s] %s\n" % (now.strftime("%Y-%m-%d %H:%M:%S"), level, msg))
     except Exception:
         pass
 
 
 def log(msg: str, level: str = "INFO") -> None:
-    """统一日志输出,带时间戳和级别颜色。
-
-    :param msg: 日志内容
-    :param level: INFO / SUCCESS / WARNING / ERROR / DEBUG
-    """
-    # 先落盘：Chaquopy 的后台线程里 stdout 可能不可用，print 会抛异常。
-    # 如果先 print 再写文件，文件日志会一起丢掉——而这正是排查息屏失效
-    # 唯一靠得住的东西。
+    """统一日志输出，先落盘再打印避免后台线程 stdout 异常丢日志。"""
     _write_file(level, msg)
     try:
         color = _LEVEL_COLORS.get(level, "")
         ts = datetime.now().strftime("%H:%M:%S")
-        # Windows 终端可能不支持 ANSI,检测后降级
         if sys.platform == "win32" and not _supports_ansi():
             print(f"[{ts}] [{level}] {msg}", flush=True)
         else:

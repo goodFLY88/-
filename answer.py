@@ -655,15 +655,15 @@ def _submit_spoc_exam(client: ZjyClient, nickname: str, exam_id: str,
         rec_data = client.api_get("spoc/exam/record/list", {
             "examId": exam_id, "classId": class_id, "pageNum": "1", "pageSize": "10",
         })
-        if rec_data and rec_data.get("code") == 200 and rec_data.get("data"):
-            rows = rec_data["data"].get("rows") or rec_data["data"]
-            if isinstance(rows, list):
-                for row in rows:
-                    rid = row.get("id")
-                    if rid:
-                        del_res = client.api_delete("spoc/exam/record", {"id": str(rid)})
-                        if del_res and del_res.get("code") == 200:
-                            log(f"[{nickname}] SPOC删除旧记录成功(id={rid})", "INFO")
+        rows = client.extract_rows(rec_data) if rec_data else []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            rid = row.get("id")
+            if rid:
+                del_res = client.api_delete("spoc/exam/record", {"id": str(rid)})
+                if del_res and del_res.get("code") == 200:
+                    log(f"[{nickname}] SPOC删除旧记录成功(id={rid})", "INFO")
     except Exception as e:
         log(f"[{nickname}] SPOC删除旧记录异常: {e}", "WARNING")
 
@@ -725,8 +725,9 @@ def _submit_spoc_exam(client: ZjyClient, nickname: str, exam_id: str,
                 pass
 
         if type_id in ["1", "2"]:
-            # 选择题
-            final_answer = str(raw_answer) if raw_answer else ""
+            # 选择题：统一兼容字母答案（如 "A,C"）和数字 SortOrder（如 "0,2"）
+            ref_dj = (classmate_q.get("dataJson") or classmate_q.get("optionSort")) if classmate_q else student_data_json
+            final_answer = _convert_choice_answer(raw_answer, ref_dj) if raw_answer else ""
             if isinstance(student_opts, list):
                 classmate_opts = []
                 if classmate_q:
@@ -840,12 +841,19 @@ def _submit_spoc_exam(client: ZjyClient, nickname: str, exam_id: str,
     if record_id_for_submit:
         spoc_submit_body["id"] = record_id_for_submit
 
-    # 8. SPOC考试真实等待
     submitted = False
     record_id = None
     if str(category_id) == "2" and exam_time > 0:
         log(f"[{nickname}] SPOC考试真实等待 {exam_time} 秒 ({exam_time//60}分{exam_time%60}秒),请勿关闭...", "INFO")
-        time.sleep(exam_time)
+        try:
+            from speed_course import stop_requested as is_stopped
+        except Exception:
+            is_stopped = lambda: False
+        for _ in range(int(exam_time)):
+            if is_stopped():
+                log(f"[{nickname}] SPOC考试等待已中断，取消提交", "WARNING")
+                return {"code": 500, "msg": "已手动停止"}
+            time.sleep(1)
         log(f"[{nickname}] SPOC考试等待完成,开始提交", "INFO")
 
     # 9. 提交
@@ -951,6 +959,8 @@ def _submit_spoc_exam(client: ZjyClient, nickname: str, exam_id: str,
                 if result and result.get("code") == 200:
                     spoc_success += 1
                     spoc_fail_streak = 0
+                else:
+                    spoc_fail_streak += 1
             except Exception:
                 spoc_fail_streak += 1
             if spoc_fail_streak >= 5:

@@ -189,7 +189,11 @@ async function api(path, body, ms) {
     const r = await fetch(path, opt);
     const j = await r.json().catch(() => null);
     if (!j) throw new Error('响应解析失败');
-    if (j.ok === false && j.msg) throw new Error(j.msg);
+    if (j.ok === false && j.msg) {
+      const err = new Error(j.msg);
+      err.data = j;
+      throw err;
+    }
     return j;
   } catch (e) {
     if (e && e.name === 'AbortError') throw new Error('请求超时，请稍后重试');
@@ -535,19 +539,29 @@ function _courseMatches(c) {
   return true;
 }
 
-function syncSelectedCourse(list) {
-  if (!list || !list.length) { S.courseIdx = -1; return; }
-  if (S.courseIdx >= list.length) S.courseIdx = -1;
-  const last = lastCourseName();
-  if (S.courseIdx < 0) {
-    const hit = last ? list.find(c => c.name === last) : null;
-    S.courseIdx = hit ? hit.i : list[0].i;
-  } else {
-    const cur = list.find(c => c.i === S.courseIdx);
-    if (cur && last && cur.name !== last) {
-      const hit = list.find(c => c.name === last);
-      if (hit) S.courseIdx = hit.i;
-    }
+function courseKey(course) {
+  if (!course) return '';
+  const compositeKey = [course.courseInfoId || '', course.classId || '', course.courseId || ''].join('|');
+  return compositeKey === '||' ? (course.name || '') : compositeKey;
+}
+
+function syncSelectedCourse(courses) {
+  if (!courses || !courses.length) { S.courseIdx = -1; return; }
+  if (S.courseIdx >= courses.length) S.courseIdx = -1;
+  const savedKey = lastCourseKey();
+  const savedName = lastCourseName();
+  const matchesSaved = course => (savedKey && courseKey(course) === savedKey)
+    || (!savedKey && savedName && course.name === savedName);
+  const findSaved = () => (savedKey ? courses.find(c => courseKey(c) === savedKey) : null)
+    || (savedName ? courses.find(c => c.name === savedName) : null);
+
+  const current = S.courseIdx >= 0 ? courses.find(c => c.i === S.courseIdx) : null;
+  if (!current) {
+    const matched = findSaved();
+    S.courseIdx = matched ? matched.i : courses[0].i;
+  } else if ((savedKey || savedName) && !matchesSaved(current)) {
+    const matched = findSaved();
+    if (matched) S.courseIdx = matched.i;
   }
 }
 
@@ -732,11 +746,20 @@ async function ensureCourses(force) {
   }
 }
 
-function rememberCourse(name) {
-  try { localStorage.setItem('lastCourse', name || ''); } catch (e) { /* 忽略 */ }
+function rememberCourse(c) {
+  const name = typeof c === 'string' ? c : ((c && c.name) || '');
+  const key = typeof c === 'object' && c ? courseKey(c) : '';
+  try {
+    localStorage.setItem('lastCourse', name);
+    if (key) localStorage.setItem('lastCourseKey', key);
+    else localStorage.removeItem('lastCourseKey');
+  } catch (e) { /* 忽略 */ }
 }
 function lastCourseName() {
   try { return localStorage.getItem('lastCourse') || ''; } catch (e) { return ''; }
+}
+function lastCourseKey() {
+  try { return localStorage.getItem('lastCourseKey') || ''; } catch (e) { return ''; }
 }
 
 function pickCourse(i) {
@@ -748,7 +771,7 @@ function pickCourse(i) {
     S.testFilter = 'all';
   }
   S.courseIdx = i;
-  rememberCourse(c.name);
+  rememberCourse(c);
   S.scroll[S.tab] = 0;
   render();
 }
@@ -823,8 +846,48 @@ function signId(i) {
   const arr = (S.signCache[S.courseIdx] || {}).signs || [];
   return (arr[i] || {}).sid || '';
 }
-function isAbsent(s) { return s.status === '0'; }
-function fixable(s) { return ['2', '3', '4', '5'].indexOf(String(s.status)) >= 0; }
+function findSignInCache(courseIdx, sid, fallbackIdx) {
+  const arr = (S.signCache[courseIdx] || {}).signs || [];
+  if (sid) {
+    const hit = arr.find(x => x && x.sid === sid);
+    if (hit) return hit;
+  }
+  return arr[fallbackIdx] || null;
+}
+function parseDateTime(raw) {
+  const match = /^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(String(raw || '').trim());
+  return match ? new Date(+match[1], +match[2] - 1, +match[3], +match[4], +match[5], +(match[6] || 0)) : null;
+}
+function localTimestamp(date) {
+  const now = date || new Date();
+  const pad = n => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+}
+function signPhase(sign) {
+  if (!sign) return 'ended';
+  const state = sign.state == null ? '' : String(sign.state).trim();
+  const nowMs = Date.now();
+  const startDt = parseDateTime(sign.start || sign.startTime);
+  const endDt = parseDateTime(sign.end || sign.endTime);
+  const isPastEnd = !!(endDt && nowMs > endDt.getTime());
+
+  if (state === '2' || isPastEnd) return 'ended';
+  if (state === '0') return 'upcoming';
+  if (state === '1') return 'live';
+  if (sign.notStarted) return 'upcoming';
+  if (sign.live) return 'live';
+  if (sign.isEnded) return 'ended';
+  if (startDt && nowMs < startDt.getTime()) return 'upcoming';
+  return (startDt || endDt) ? 'live' : 'ended';
+}
+function isAbsent(sign) { return sign.status === '0'; }
+function fixable(sign) { return ['2', '3', '4', '5'].indexOf(String(sign.status)) >= 0; }
+function signMetaText(sign, phase, absent) {
+  if (!absent) return hhmm(sign.time) ? '打卡 ' + hhmm(sign.time) : '';
+  if (phase === 'upcoming') return hhmm(sign.start) ? '开始 ' + hhmm(sign.start) : '尚未开始';
+  if (phase === 'live') return hhmm(sign.end) ? '进行中 · 截止 ' + hhmm(sign.end) : '进行中';
+  return hhmm(sign.end) ? '截止 ' + hhmm(sign.end) : '';
+}
 
 const WEEK = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
@@ -931,30 +994,36 @@ function paintSigns(signs, cached) {
   } else {
     html += `<div class="hintline"><span>共显示 ${list.length} 条记录</span><span>点击行查看名单${signs.some(s => ticketLabel(s)) ? '与凭证' : ''} ›</span></div>`;
     html += `<div class="slist">`;
-    list.forEach(s => {
-      const cls = s.status === '1' ? 'ok'
-        : (s.status === '0' ? 'err' : (s.status === '?' ? 'grey' : 'warn'));
-      const d = dateParts(s.date);
-      const t = hhmm(s.time);
-      const meta = [s.type,
-        s.status === '0'
-          ? (hhmm(s.end) ? '截止 ' + hhmm(s.end) : '')
-          : (t ? '打卡 ' + t : '')]
-        .filter(Boolean).join(' · ');
-      const canFix = fixable(s);
-      const absent = isAbsent(s);
-      html += `<div class="sitem ${absent ? 'todo' : ''}" data-sign="${s.i}">
+    list.forEach(sign => {
+      const statusCls = sign.status === '1' ? 'ok'
+        : (sign.status === '0' ? 'err' : (sign.status === '?' ? 'grey' : 'warn'));
+      const dateInfo = dateParts(sign.date);
+      const canFix = fixable(sign);
+      const absent = isAbsent(sign);
+      const phase = signPhase(sign);
+      const isLiveAbsent = absent && phase === 'live';
+      const isEndedAbsent = absent && phase === 'ended';
+      const isUpcomingAbsent = absent && phase === 'upcoming';
+      const meta = [sign.type, signMetaText(sign, phase, absent)].filter(Boolean).join(' · ');
+      const rowCls = isLiveAbsent ? 'live' : (isEndedAbsent ? 'todo' : '');
+      const dateCls = isLiveAbsent ? ' live' : (isEndedAbsent ? ' hot' : '');
+      const tagCls = isUpcomingAbsent ? 'grey' : (isLiveAbsent ? 'warn' : statusCls);
+      const tagTxt = isUpcomingAbsent ? '未开始' : (sign.statusText || '未知');
+      const badgeHtml = isLiveAbsent
+        ? '<span class="today yes">进行中</span>'
+        : (dateInfo.tag ? `<span class="today${dateInfo.tag === '今天' ? ' yes' : ''}">${dateInfo.tag}</span>` : '');
+      html += `<div class="sitem ${rowCls}" data-sign="${sign.i}">
         <div class="shead">
-          <div class="sdate${absent ? ' hot' : ''}"><b>${esc(d.md)}</b><span>${esc(d.wd || (s.date || '').slice(0, 4))}</span></div>
+          <div class="sdate${dateCls}"><b>${esc(dateInfo.md)}</b><span>${esc(dateInfo.wd || (sign.date || '').slice(0, 4))}</span></div>
           <div class="sbody">
-            <div class="n">${esc(shortTitle(s.title) || '课堂签到')}${
-              d.tag ? `<span class="today${d.tag === '今天' ? ' yes' : ''}">${d.tag}</span>` : ''}</div>
+            <div class="n">${esc(shortTitle(sign.title) || '课堂签到')}${badgeHtml}</div>
             <div class="d">${esc(meta || '课堂签到')}</div>
           </div>
           <div class="send">
-            ${canFix ? `<button class="btn sm sfix" onclick="event.stopPropagation();openChangeStatus(${s.i})">改签</button>` : ''}
-            ${absent ? `<button class="btn sm sfix" onclick="event.stopPropagation();doMakeupSign(${s.i})">补签</button>` : ''}
-            <span class="tag ${cls}">${esc(s.statusText || '未知')}</span>
+            ${canFix ? `<button class="btn sm sfix" onclick="event.stopPropagation();openChangeStatus(${sign.i})">改签</button>` : ''}
+            ${isLiveAbsent ? `<button class="btn sm sgo" onclick="event.stopPropagation();doSignNow(${sign.i})">签到</button>` : ''}
+            ${isEndedAbsent ? `<button class="btn sm sfix" onclick="event.stopPropagation();doMakeupSign(${sign.i})">补签</button>` : ''}
+            <span class="tag ${tagCls}">${esc(tagTxt)}</span>
             <i class="chev" aria-hidden="true">›</i>
           </div>
         </div>
@@ -1023,10 +1092,10 @@ function paintTicket(r, i) {
           <div><span>编号</span><b>${esc(r.qrNumber || '-')}</b></div>
           ${r.live ? `<div><span>生成于</span><b>${esc((r.qrStamp || '').slice(11) || '-')}</b></div>` : ''}
         </div>`;
-      if (!r.live) {
-        html += `<div class="hintbar grey">签到已结束，此码仅作历史留存，扫码无效。</div>`;
-      } else if (r.state === '0') {
+      if (r.state === '0') {
         html += `<div class="hintbar">签到尚未开始，此为老师预置二维码。</div>`;
+      } else if (!r.live) {
+        html += `<div class="hintbar grey">签到已结束，此码仅作历史留存，扫码无效。</div>`;
       } else if (r.autoRefresh) {
         html += `<div class="hintbar">当前有效码，每 ${r.refreshSec || 20} 秒自动刷新，请尽快扫码。</div>`;
       }
@@ -1153,24 +1222,33 @@ function paintRoster() {
   if (st.leave) chips.push(`<button class="chip warn${on('leave')}" onclick="setRosterFilter('leave')">请假 ${st.leave}</button>`);
   chips.push(`<button class="chip err${on('absent')}" onclick="setRosterFilter('absent')">未签 ${st.absent || 0}</button>`);
 
+  const cachedSigns = (S.signCache[S.courseIdx] || {}).signs || [];
+  const cachedSign = rosterSign >= 0 ? (cachedSigns[rosterSign] || null) : null;
+  const phase = signPhase(Object.assign({}, cachedSign || {}, sg));
   const span = sg.start ? `${hhmm(sg.start)}–${hhmm(sg.end)}` : '';
   const meCls = !me ? 'bad'
-    : (me.status === '0' ? 'bad' : (me.status === '1' ? 'good' : 'warn'));
-  const meAction = me && fixable(me)
-    ? `<button class="btn sm line" style="margin-left:auto" onclick="openChangeStatus(rosterSign,'roster')">改签</button>`
-    : (me && isAbsent(me)
-      ? `<button class="btn sm line" style="margin-left:auto" onclick="doMakeupSign(rosterSign)">补签</button>`
-      : '');
+    : (me.status === '0' ? (phase === 'upcoming' ? 'warn' : 'bad') : (me.status === '1' ? 'good' : 'warn'));
+  let meAction = '';
+  if (me && fixable(me)) {
+    meAction = `<button class="btn sm line" style="margin-left:auto" onclick="openChangeStatus(rosterSign,'roster')">改签</button>`;
+  } else if (me && isAbsent(me)) {
+    if (phase === 'live') {
+      meAction = `<button class="btn sm" style="margin-left:auto" onclick="doSignNow(rosterSign,'roster')">签到</button>`;
+    } else if (phase === 'ended') {
+      meAction = `<button class="btn sm line" style="margin-left:auto" onclick="doMakeupSign(rosterSign,'roster')">补签</button>`;
+    } else {
+      meAction = `<span class="tag grey" style="margin-left:auto">未开始</span>`;
+    }
+  }
   const meLine = me
     ? `<div class="me-line ${meCls}">
-         <span>我的状态</span><b>${esc(me.statusText || '')}</b>
+         <span>我的状态</span><b>${esc(isAbsent(me) && phase === 'upcoming' ? '未开始' : (me.statusText || ''))}</b>
          ${me.time && !meAction ? `<span class="t">${esc(hhmm(me.time))}</span>` : ''}
          ${meAction}
        </div>`
     : `<div class="me-line bad"><span>我不在这份名单里</span></div>`;
 
-  const cached = (S.signCache[S.courseIdx] || {}).signs || [];
-  const tk = rosterSign >= 0 && cached[rosterSign] ? ticketLabel(cached[rosterSign]) : '';
+  const tk = cachedSign ? ticketLabel(cachedSign) : '';
 
   openSheet(`<div class="sheet-hd">
       <div style="min-width:0">
@@ -1305,9 +1383,10 @@ async function doChangeStatus(i, st) {
       idx: reqIdx, sign: i, sid: reqSid, status: st,
     }, 40000);
     const arr = (S.signCache[reqIdx] || {}).signs || [];
-    if (r.ok && arr[i]) {
-      arr[i].status = st;
-      arr[i].statusText = label;
+    const hit = findSignInCache(reqIdx, reqSid, i);
+    if (r.ok && hit) {
+      hit.status = st;
+      hit.statusText = label;
       if (S.tab === 'sign' && S.courseIdx === reqIdx) paintSigns(arr, true);
     }
     sheetBusyLock = false;
@@ -1323,41 +1402,81 @@ async function doChangeStatus(i, st) {
   }
 }
 
-function doMakeupSign(i) {
+async function submitSignOne(courseIdx, signIdx, targetSid, signName, allowMakeup, from) {
   if (S.statusBusy) return;
-  const reqIdx = S.courseIdx;
-  const reqSid = signId(i);
-  const arr = (S.signCache[reqIdx] || {}).signs || [];
-  const s = arr[i] || {};
-  const name = shortTitle(s.title) || '课堂签到';
+  S.statusBusy = 1;
+  showBusySheet(
+    allowMakeup ? '正在执行补签…' : '正在提交签到…',
+    allowMakeup
+      ? `正在为「${signName}」创建签到记录并恢复时间窗，最多可能需要 1 分钟`
+      : `正在为「${signName}」提交签到，请稍候…`
+  );
+  try {
+    const resp = await api('/api/sign/one', {
+      idx: courseIdx, sign: signIdx, sid: targetSid, allowMakeup: !!allowMakeup,
+    }, allowMakeup ? 90000 : 45000);
+    const cachedSigns = (S.signCache[courseIdx] || {}).signs || [];
+    const targetSign = findSignInCache(courseIdx, targetSid, signIdx);
+    if (resp.ok && targetSign) {
+      targetSign.status = '1';
+      targetSign.statusText = '已签到';
+      targetSign.time = targetSign.time || localTimestamp();
+      if (S.tab === 'sign' && S.courseIdx === courseIdx) paintSigns(cachedSigns, true);
+    }
+    sheetBusyLock = false;
+    const actionLabel = allowMakeup ? '补签' : '签到';
+    toast(resp.msg || (resp.ok ? actionLabel + '成功' : actionLabel + '失败'));
+    if (resp.ok && from === 'roster' && S.courseIdx === courseIdx) openRoster(signIdx);
+    else closeSheet();
+  } catch (err) {
+    sheetBusyLock = false;
+    if (!allowMakeup && err && err.data && err.data.needMakeup) {
+      const cachedSigns = (S.signCache[courseIdx] || {}).signs || [];
+      const targetSign = findSignInCache(courseIdx, targetSid, signIdx);
+      if (targetSign) {
+        Object.assign(targetSign, { state: '2', live: false, isEnded: true, phase: 'ended' });
+        if (S.tab === 'sign' && S.courseIdx === courseIdx) paintSigns(cachedSigns, true);
+      }
+      S.statusBusy = 0;
+      doMakeupSign(signIdx, from, '这次签到刚刚已截止，是否改为补签？');
+      return;
+    }
+    closeSheet();
+    toast(err.message);
+  } finally {
+    S.statusBusy = 0;
+  }
+}
+
+function doSignNow(signIdx, from) {
+  if (S.statusBusy) return;
+  const courseIdx = S.courseIdx;
+  const targetSid = signId(signIdx);
+  const sign = findSignInCache(courseIdx, targetSid, signIdx) || {};
+  const phase = signPhase(sign);
+  if (phase === 'upcoming') {
+    toast('这次签到尚未开始，到点直接签到即可');
+    return;
+  }
+  if (phase === 'ended') {
+    doMakeupSign(signIdx, from);
+    return;
+  }
+  haptic(1);
+  submitSignOne(courseIdx, signIdx, targetSid, shortTitle(sign.title) || '课堂签到', false, from);
+}
+
+function doMakeupSign(signIdx, from, leadLine) {
+  if (S.statusBusy) return;
+  const courseIdx = S.courseIdx;
+  const targetSid = signId(signIdx);
+  const sign = findSignInCache(courseIdx, targetSid, signIdx) || {};
+  const signName = shortTitle(sign.title) || '课堂签到';
   confirmBox('补签确认', [
-    `将为「${name}」补一条签到记录。`,
+    leadLine || `将为「${signName}」补一条签到记录。`,
     '后台会临时延后这次签到的截止时间，补签完成后立即恢复原时间。',
     '这一分钟内同班同学也可签到，确认后继续。',
-  ], '确认补签', async () => {
-    S.statusBusy = 1;
-    showBusySheet('正在执行补签…', `正在为「${name}」创建签到记录并恢复时间窗，最多可能需要 1 分钟`);
-    try {
-      const r = await api('/api/sign/one', {
-        idx: reqIdx, sign: i, sid: reqSid,
-      }, 90000);
-      const latestArr = (S.signCache[reqIdx] || {}).signs || [];
-      if (r.ok && latestArr[i]) {
-        latestArr[i].status = '1';
-        latestArr[i].statusText = '已签到';
-        if (S.tab === 'sign' && S.courseIdx === reqIdx) paintSigns(latestArr, true);
-      }
-      sheetBusyLock = false;
-      closeSheet();
-      toast(r.ok ? '补签成功' : (r.msg || '补签失败'));
-    } catch (e) {
-      sheetBusyLock = false;
-      closeSheet();
-      toast(e.message);
-    } finally {
-      S.statusBusy = 0;
-    }
-  });
+  ], '确认补签', () => submitSignOne(courseIdx, signIdx, targetSid, signName, true, from));
 }
 
 /* ---------- 作业与测验统一模块（study Tab） ---------- */
@@ -1750,7 +1869,9 @@ function paintExamDetail(r) {
       html += `<div class="notebox">已过作答时间。提交时会先临时重新开放时间窗再作答，提交完自动关闭；若平台拒绝则无法作答。</div>`;
     }
   } else if (kind === 'test' && st !== 0 && e.canSubmit) {
-    html += `<div class="notebox">已作答过。重新提交会临时开放时间窗再答一次，平台新增一条记录并展示最新成绩，旧记录保留在历史中。</div>`;
+    html += `<div class="notebox">${e.windowOpen
+      ? '已作答过。重新提交会新增一条记录并展示最新成绩，旧记录保留在历史中。'
+      : '已作答过。重新提交会临时开放时间窗再答一次，平台新增一条记录并展示最新成绩，旧记录保留在历史中。'}</div>`;
   }
 
   let foot = '';
@@ -1867,7 +1988,7 @@ function doExamSubmit() {
           }, 180000)
         : await api('/api/exam/submit', {
             idx: S.courseIdx, id: cur.id, categoryId: cur.categoryId, title: cur.title,
-          }, 180000);
+          }, 240000);
       sheetBusyLock = false;
       toast(r.msg || '提交成功');
       if (kind === 'test') {
@@ -2143,7 +2264,7 @@ async function openPerm(kind) {
   try {
     if (kind === 'battery') {
       const r = await api('/api/battery', {}, 15000);
-      toast(r && r.ok ? '已唤起电池优化白名单' : ((r && r.msg) || '操作失败'));
+      toast(r && r.ok ? (r.already ? '已在电池优化白名单中' : '已唤起电池优化白名单') : ((r && r.msg) || '操作失败'));
       return;
     }
     const r = await api('/api/permissions/open', { kind }, 15000);
@@ -2477,31 +2598,39 @@ function logRow(l) {
 function paintLogs() {
   const box = document.getElementById('logbox');
   if (!box) return;
-  const src = S.logLevel === 'err'
+  const sourceLogs = S.logLevel === 'err'
     ? S.logs.filter(l => l.l === 'ERROR' || l.l === 'WARNING')
     : S.logs;
-  const cnt = document.getElementById('logcnt');
-  if (cnt) cnt.textContent = `(${src.length})`;
-  const list = S.logOpen ? src : src.slice(-4);
-  if (!list.length) {
+  const counterEl = document.getElementById('logcnt');
+  if (counterEl) counterEl.textContent = `(${sourceLogs.length})`;
+  const visibleLogs = S.logOpen ? sourceLogs : sourceLogs.slice(-4);
+  if (!visibleLogs.length) {
     box.innerHTML = `<div class="log-empty">${S.logLevel === 'err' ? '暂无警告或异常日志' : '暂无运行日志'}</div>`;
     S.logDirty = false;
     return;
   }
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 24;
-  const shown = box.childElementCount;
+  const shownCount = box.childElementCount;
   const sameMode = box.dataset.open === String(!!S.logOpen) && box.dataset.lv === S.logLevel;
-  if (!S.logDirty && sameMode && shown > 0 && list.length === shown) {
-    // 无需重绘
-  } else if (!S.logDirty && sameMode && shown > 0 && list.length > shown && !box.querySelector('.log-empty')) {
-    box.insertAdjacentHTML('beforeend', list.slice(shown).map(logRow).join(''));
-    while (box.childElementCount > list.length && box.firstElementChild) {
+  const firstSeq = String((visibleLogs[0] && visibleLogs[0].n) || '');
+  const lastSeq = String((visibleLogs[visibleLogs.length - 1] && visibleLogs[visibleLogs.length - 1].n) || '');
+  const isUnchanged = !S.logDirty && sameMode && shownCount === visibleLogs.length
+    && box.dataset.firstN === firstSeq && box.dataset.lastN === lastSeq;
+  const canAppend = !S.logDirty && S.logOpen && sameMode && shownCount > 0
+    && visibleLogs.length > shownCount && box.dataset.firstN === firstSeq && !box.querySelector('.log-empty');
+
+  if (canAppend) {
+    box.insertAdjacentHTML('beforeend', visibleLogs.slice(shownCount).map(logRow).join(''));
+    while (box.childElementCount > visibleLogs.length && box.firstElementChild) {
       box.firstElementChild.remove();
     }
-  } else {
-    box.innerHTML = list.map(logRow).join('');
+    box.dataset.lastN = lastSeq;
+  } else if (!isUnchanged) {
+    box.innerHTML = visibleLogs.map(logRow).join('');
     box.dataset.open = String(!!S.logOpen);
     box.dataset.lv = S.logLevel;
+    box.dataset.firstN = firstSeq;
+    box.dataset.lastN = lastSeq;
     S.logDirty = false;
   }
   if (S.logOpen && atBottom) box.scrollTop = box.scrollHeight;

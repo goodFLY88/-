@@ -10,7 +10,7 @@ source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,ttf,json,html,css,js,webp
 source.exclude_dirs = tests, bin, .git, .github, .buildozer, __pycache__, logs, cache, release
 
-version = 2.14.0
+version = 2.14.1
 
 # 版本必须锁定:
 # 1) KivyMD 2.0 是破坏性重构,删除了 1.x 的 OneLineListItem/TwoLineListItem 等

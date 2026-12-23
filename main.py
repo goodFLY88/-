@@ -23,7 +23,7 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.label import Label
 from kivy.app import App
 
-APP_VERSION = "v2.14.0"
+APP_VERSION = "v2.14.1"
 WEB_PORT = 8931
 HOME_URL = "http://127.0.0.1:%d/" % WEB_PORT
 
@@ -131,6 +131,10 @@ def _install_crash_logger():
 
 
 _webview_ref = [None]
+_activity_ref = [None]
+_theme_value_cb = [None]
+_last_dark = [None]
+_last_ext = [None]
 
 
 def _is_android():
@@ -248,7 +252,16 @@ def _show_webview(url):
             except Exception:
                 pass
             web.loadUrl(url)
-            _style_status_bar(activity)
+            _activity_ref[0] = activity
+            _apply_system_bars(activity, _system_dark(activity))
+            try:
+                _theme_value_cb[0] = _make_theme_callback()
+            except Exception as e:
+                print("[theme] callback 创建失败:", e, flush=True)
+            try:
+                Clock.schedule_interval(_poll_web_tick, 0.8)
+            except Exception:
+                pass
             print("[webview] loaded", url, flush=True)
         except Exception:
             traceback.print_exc()
@@ -257,29 +270,136 @@ def _show_webview(url):
     _go()
 
 
-def _style_status_bar(activity):
+def _system_dark(activity):
+    """系统是否处于深色模式（uiMode & UI_MODE_NIGHT_MASK(0x30) == NIGHT_YES(0x20)）。"""
+    try:
+        cfg = activity.getResources().getConfiguration()
+        return (int(cfg.uiMode) & 0x30) == 0x20
+    except Exception:
+        return False
+
+
+def _apply_system_bars(activity, dark, top_hex=None, nav_hex=None):
+    """同步状态栏/导航栏颜色与图标明暗（与参考 MainActivity 的配色一致）。"""
     try:
         from jnius import autoclass
         window = activity.getWindow()
-        FLAG_FULLSCREEN = 1024
-        FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS = -2147483648
-        window.clearFlags(FLAG_FULLSCREEN)
-        window.addFlags(FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        top_hex = top_hex or ("#0B0E13" if dark else "#F3F5F8")
+        nav_hex = nav_hex or ("#121720" if dark else "#FFFFFF")
+        ColorCls = autoclass("android.graphics.Color")
+        window.clearFlags(1024)
+        window.addFlags(-2147483648)
+        window.setStatusBarColor(ColorCls.parseColor(top_hex))
+        try:
+            window.setNavigationBarColor(ColorCls.parseColor(nav_hex))
+        except Exception:
+            pass
         view = window.getDecorView()
         try:
             view.setFitsSystemWindows(True)
         except Exception:
             pass
-        # LIGHT_STATUS_BAR(0x2000) | LIGHT_NAVIGATION_BAR(0x10)
-        view.setSystemUiVisibility(0x2010)
-        ColorCls = autoclass("android.graphics.Color")
-        window.setStatusBarColor(ColorCls.parseColor("#F3F5F8"))
-        try:
-            window.setNavigationBarColor(ColorCls.parseColor("#FFFFFF"))
-        except Exception:
-            pass
+        # 浅色底用深色图标 LIGHT_STATUS_BAR(0x2000) | LIGHT_NAVIGATION_BAR(0x10)；深色底用浅色图标
+        view.setSystemUiVisibility(0 if dark else 0x2010)
+        web = _webview_ref[0]
+        if web is not None:
+            try:
+                web.setBackgroundColor(ColorCls.parseColor(top_hex))
+            except Exception:
+                pass
     except Exception as e:
         print("[statusbar] 设置失败:", e, flush=True)
+
+
+def _make_theme_callback():
+    """接收 evaluateJavascript 的返回值，前端 data-theme 变化时同步系统栏。"""
+    from jnius import PythonJavaClass, java_method
+
+    class _ThemeCB(PythonJavaClass):
+        __javacontext__ = "app"
+        __javainterfaces__ = ["android/webkit/ValueCallback"]
+
+        def __init__(self):
+            super().__init__()
+
+        @java_method("(Ljava/lang/Object;)V")
+        def onReceiveValue(self, value):
+            try:
+                s = str(value) if value is not None else ""
+                dark = "dark" in s
+                if _last_dark[0] == dark:
+                    return
+                _last_dark[0] = dark
+                act = _activity_ref[0]
+                if act is not None:
+                    _apply_system_bars(act, dark)
+            except Exception:
+                pass
+
+    return _ThemeCB()
+
+
+def _url_allowed(u):
+    """本地页面、登录链路（icve.com.cn 域 + 本地 9527 回调）留在 WebView 内。"""
+    if u.startswith(HOME_URL) or u.startswith("http://127.0.0.1:9527"):
+        return True
+    if u in ("about:blank", "") or u.startswith("data:") or u.startswith("javascript:"):
+        return True
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(u).hostname or "").lower()
+        return host == "icve.com.cn" or host.endswith(".icve.com.cn")
+    except Exception:
+        return False
+
+
+def _open_external(url):
+    try:
+        from android import mActivity
+        from jnius import autoclass
+        Intent = autoclass("android.content.Intent")
+        Uri = autoclass("android.net.Uri")
+        mActivity.startActivity(Intent("android.intent.action.VIEW", Uri.parse(url)))
+    except Exception as e:
+        print("[external] 打开失败:", e, flush=True)
+
+
+def _poll_web_tick(_dt):
+    """定时：读取前端 data-theme 同步系统栏（及深色模式），外部链接交给系统浏览器。"""
+    web = _webview_ref[0]
+    cb = _theme_value_cb[0]
+    if web is None:
+        return True
+    try:
+        from android.runnable import run_on_ui_thread
+
+        @run_on_ui_thread
+        def _tick():
+            try:
+                cur = str(web.getUrl() or "")
+                if cur and not _url_allowed(cur):
+                    if _last_ext[0] != cur:
+                        _last_ext[0] = cur
+                        _open_external(cur)
+                    try:
+                        if web.canGoBack():
+                            web.goBack()
+                        else:
+                            web.loadUrl(HOME_URL)
+                    except Exception:
+                        pass
+                    return
+                _last_ext[0] = None
+                if cb is not None:
+                    web.evaluateJavascript(
+                        "(document.documentElement.getAttribute('data-theme')||'')", cb)
+            except Exception:
+                pass
+
+        _tick()
+    except Exception:
+        pass
+    return True
 
 
 def _webview_go_back():

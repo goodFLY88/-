@@ -27,7 +27,7 @@ LOGIN_TIMEOUT = 300
 
 # 界面上显示的版本号：APK 内运行时读系统包信息（与 build.gradle.kts 的
 # versionName 自动一致）；本地预览无 Android 环境时回落到下面的兜底值。
-_FALLBACK_VERSION = "2.14.0"
+_FALLBACK_VERSION = "2.14.1"
 
 
 def _app_version():
@@ -57,6 +57,8 @@ _STATE = {
 }
 _LOCK = threading.RLock()
 _CB_TOKEN = [None]
+_CB_SRV = [None]
+_CB_LOCK = threading.Lock()
 # 每次发起/取消登录都 +1，回调线程发现自己那轮已被作废就直接退出
 _LOGIN_GEN = [0]
 # 刷课停止信号，跨线程共享
@@ -755,27 +757,36 @@ def _restore_course_cache():
 
 
 _SIGN_TYPE_MAP = {"1": "普通", "2": "手势", "3": "二维码"}
-_SIGN_STATUS_MAP = {"0": "未签到", "1": "已签到", "2": "迟到", "3": "请假", "4": "病假", "5": "事假"}
+_SIGN_STATUS_MAP = {"0": "未签到", "1": "已签到", "2": "迟到", "3": "请假", "4": "病假", "5": "事假", "?": "未知"}
+
+
+def _sign_phase_fields(sign_item):
+    phase = sign_mod.sign_phase(sign_item or {})
+    raw_state = (sign_item or {}).get("state")
+    return {
+        "state": str(raw_state).strip() if raw_state is not None else "",
+        "phase": phase,
+        "live": phase == "live",
+        "isEnded": phase == "ended",
+        "notStarted": phase == "upcoming",
+    }
 
 
 def _slim_signs(signs):
-    out = []
-    for i, s in enumerate(signs or []):
-        st = str(s.get("myStatus", "0"))
-        out.append({
-            "i": i,
-            "sid": s.get("signId", ""),
-            "date": s.get("teachDate", ""),
-            "title": s.get("teachTitle", ""),
-            "type": _SIGN_TYPE_MAP.get(str(s.get("signType", "")), "?"),
-            "signType": str(s.get("signType", "")),
-            "status": st,
-            "statusText": _SIGN_STATUS_MAP.get(st, "?"),
-            "time": s.get("mySignTime", ""),
-            "start": s.get("startTime", ""),
-            "end": s.get("endTime", ""),
-        })
-    return out
+    return [{
+        "i": idx,
+        "sid": item.get("signId", ""),
+        "date": item.get("teachDate", ""),
+        "title": item.get("teachTitle", ""),
+        "type": _SIGN_TYPE_MAP.get(str(item.get("signType", "")), "?"),
+        "signType": str(item.get("signType", "")),
+        "status": str(item.get("myStatus", "0")),
+        "statusText": _SIGN_STATUS_MAP.get(str(item.get("myStatus", "0")), "未知"),
+        "time": item.get("mySignTime", ""),
+        "start": item.get("startTime", ""),
+        "end": item.get("endTime", ""),
+        **_sign_phase_fields(item),
+    } for idx, item in enumerate(signs or [])]
 
 
 def _save_sign_cache():
@@ -800,491 +811,461 @@ def _restore_sign_cache():
 def api_sign_list(idx, force=False, full=False):
     _need_login()
     course = _course_by_index(idx)
-    key = course.get("courseInfoId", "") or str(idx)
+    course_key = course.get("courseInfoId", "") or str(idx)
     now = time.time()
 
     if not force:
-        hit = _SIGN_CACHE.get(key)
-        if hit:
-            # 缓存存在就立刻返回（哪怕过期），前端随后再静默拉一次最新的。
-            # 这样点"签到"是瞬时打开，不会先卡 2 秒白屏。
+        cached_entry = _SIGN_CACHE.get(course_key)
+        if cached_entry:
             with _LOCK:
-                _STATE["signs"] = list(hit["signs"])
+                _STATE["signs"] = list(cached_entry["signs"])
+            age = now - cached_entry["ts"]
             return {
                 "ok": True,
-                "signs": _slim_signs(hit["signs"]),
+                "signs": _slim_signs(cached_entry["signs"]),
                 "course": _slim_course(idx, course),
                 "cached": True,
-                "stale": (now - hit["ts"]) > SIGN_TTL,
-                "age": int(now - hit["ts"]),
+                "stale": age > SIGN_TTL,
+                "age": int(age),
             }
 
-    # 同一门课同时只跑一次全量查询：用户连点刷新 / 前端自动补一次，
-    # 都不会重复打几十个接口（原来是两份并发在打架，越点越慢）。
-    with _SIGN_LOCKS.setdefault(key, threading.Lock()):
-        hit = _SIGN_CACHE.get(key)
-        if hit and hit["ts"] >= now:
+    with _SIGN_LOCKS.setdefault(course_key, threading.Lock()):
+        cached_entry = _SIGN_CACHE.get(course_key)
+        if cached_entry and cached_entry["ts"] >= now:
             with _LOCK:
-                _STATE["signs"] = list(hit["signs"])
-            return {"ok": True, "signs": _slim_signs(hit["signs"]),
+                _STATE["signs"] = list(cached_entry["signs"])
+            return {"ok": True, "signs": _slim_signs(cached_entry["signs"]),
                     "course": _slim_course(idx, course), "cached": True, "stale": False}
 
-        client = _client()
-        # 带上上一份结果做增量：老课堂、已终态且早已结束的签到不再重复查询
         signs = sign_mod.get_signs(
-            client,
+            _client(),
             course.get("classId", ""),
             course.get("courseInfoId", ""),
             course.get("courseId", ""),
-            # 手动刷新走全量：增量会跳过很久以前的课堂，那些课堂如果被
-            # 老师事后开了补签是看不到的，所以"用户主动刷新"必须查全
-            prev=None if full else (hit or {}).get("signs"),
+            prev=None if full else (cached_entry or {}).get("signs"),
         ) or []
-        _SIGN_CACHE[key] = {"ts": time.time(), "signs": signs}
+        _SIGN_CACHE[course_key] = {"ts": time.time(), "signs": signs}
         with _LOCK:
             _STATE["signs"] = list(signs)
         _save_sign_cache()
-        absent = sum(1 for s in signs if str(s.get("myStatus")) == "0")
-        log_line = "签到记录已更新：%d 条" % len(signs)
-        if absent:
-            log_line += "，未签 %d 条" % absent
-        _log(log_line, "SUCCESS")
+        absent_count = sum(1 for item in signs if str(item.get("myStatus")) == "0")
+        summary = "签到记录已更新：%d 条" % len(signs)
+        if absent_count:
+            summary += "，未签 %d 条" % absent_count
+        _log(summary, "SUCCESS")
     return {"ok": True, "signs": _slim_signs(signs),
             "course": _slim_course(idx, course), "cached": False, "stale": False}
 
 
 def _signs_for(course, idx):
-    """按课程取签到原始数据，不再依赖全局 _STATE["signs"]。
-
-    全局那份会被"最后完成的请求"覆盖：A 课刚查完、用户已切到 B 课，
-    这时点补签就会拿 A 的签到配上 B 的 classId 请求，属于串课。
-    """
-    key = course.get("courseInfoId", "") or str(idx)
-    hit = _SIGN_CACHE.get(key)
-    if hit and hit.get("signs"):
-        return list(hit["signs"])
-    return sign_mod.get_signs(_client(), course.get("classId", ""),
-                              course.get("courseInfoId", ""),
-                              course.get("courseId", "")) or []
+    """按课程读取签到缓存，避免切课并发请求导致串课。"""
+    course_key = course.get("courseInfoId", "") or str(idx)
+    cached_entry = _SIGN_CACHE.get(course_key)
+    if cached_entry and cached_entry.get("signs"):
+        return list(cached_entry["signs"])
+    return sign_mod.get_signs(
+        _client(), course.get("classId", ""), course.get("courseInfoId", ""), course.get("courseId", "")
+    ) or []
 
 
 
 def _mark_signed(course, sign_ids, idx=-1):
-    """补签成功后就地更新缓存状态，避免下次进入又走一遍几十个接口的慢查询。"""
-    key = course.get("courseInfoId", "") or (str(idx) if idx >= 0 else "")
-    hit = _SIGN_CACHE.get(key)
-    if not hit:
-        return
-    ids = set(sign_ids)
-    for s in hit["signs"]:
-        if s.get("signId") in ids:
-            s["myStatus"] = "1"
-            s["mySignTime"] = s.get("mySignTime") or time.strftime("%Y-%m-%d %H:%M:%S")
-    hit["ts"] = time.time()
-    _save_sign_cache()
+    """就地将本地缓存中的指定签到标为已签。"""
+    course_key = course.get("courseInfoId", "") or (str(idx) if idx >= 0 else "")
+    target_ids = set(sign_ids)
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    updated = False
+    with _LOCK:
+        cache_entry = _SIGN_CACHE.get(course_key)
+        pools = (cache_entry["signs"] if cache_entry else (), _STATE.get("signs") or ())
+        for items in pools:
+            for sign_item in items:
+                if sign_item.get("signId") in target_ids:
+                    sign_item["myStatus"] = "1"
+                    sign_item["mySignTime"] = sign_item.get("mySignTime") or now_str
+                    updated = True
+        if cache_entry:
+            cache_entry["ts"] = time.time()
+    if updated and cache_entry:
+        _save_sign_cache()
 
 
 def _pick_sign(course, idx, sign_idx=0, sid=""):
-    """定位到具体某条签到：优先按 signId，没有才退回序号。
-
-    列表是并发查询出来的，同一天有好几条时先后顺序并不固定；
-    前端如果只传序号，刷新一次就可能指到隔壁那条上（补签会写错记录）。
-    """
+    """优先按 signId 定位签到，未传时回退到下标。"""
     signs = _signs_for(course, idx)
-    sid = str(sid or "")
-    if sid:
-        for i, s in enumerate(signs):
-            if str(s.get("signId") or "") == sid:
-                return signs, i
+    target_sid = str(sid or "")
+    if target_sid:
+        for pos, item in enumerate(signs):
+            if str(item.get("signId") or "") == target_sid:
+                return signs, pos
         raise RuntimeError("这条签到已不在列表里，请刷新后重试")
     try:
-        i = int(sign_idx)
+        pos = int(sign_idx)
     except Exception:
         raise RuntimeError("签到序号无效")
-    if i < 0 or i >= len(signs):
+    if pos < 0 or pos >= len(signs):
         raise RuntimeError("签到项超出范围，请先刷新签到列表")
-    return signs, i
+    return signs, pos
 
 
 def api_sign_roster(idx, sign_idx, sid=""):
-    """某次签到的全班花名册：谁签了、几点签的、谁没签。
-
-    服务端把名单拆成两个接口存：
-    - courseFaceTeachSignStudent/page/listAll：只返回"已有考勤记录"的人
-      （已签到 / 迟到 / 请假），没签到的人压根不在里面
-    - courseFaceTeachSignStudent/page/notSign：只返回没签到的人
-    两边按 studentId 合并才是完整花名册，单看一个会以为全班都签了。
-    """
+    """合并已记录(listAll)与未签(notSign)接口，返回完整签到花名册。"""
     _need_login()
     course = _course_by_index(idx)
     signs, sign_idx = _pick_sign(course, idx, sign_idx, sid)
-    s = signs[sign_idx]
-    sign_id = s.get("signId") or ""
+    sign_item = signs[sign_idx]
+    sign_id = sign_item.get("signId") or ""
     if not sign_id:
         raise RuntimeError("这条签到缺少 signId，请刷新列表")
 
     class_id = course.get("classId", "")
     client = _client()
-    me_id = str(course.get("studentId") or client.stu_id or "")
+    my_student_id = str(course.get("studentId") or client.stu_id or "")
 
-    def _fetch(path):
+    def fetch_rows(path):
         try:
-            r = client.api_get(path, {
-                "signId": sign_id, "classId": class_id,
-                "pageNum": "1", "pageSize": "300",
+            resp = client.api_get(path, {
+                "signId": sign_id, "classId": class_id, "pageNum": "1", "pageSize": "300",
             })
-            return client.extract_rows(r) or []
-        except Exception as e:
-            _log("花名册查询失败(%s): %s" % (path.rsplit("/", 1)[-1], e), "WARNING")
+            return client.extract_rows(resp) or []
+        except Exception as exc:
+            _log("花名册查询失败(%s): %s" % (path.rsplit("/", 1)[-1], exc), "WARNING")
             return []
 
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_have = pool.submit(_fetch, "spoc/courseFaceTeachSignStudent/page/listAll")
-        f_miss = pool.submit(_fetch, "spoc/courseFaceTeachSignStudent/page/notSign")
-        have, miss = f_have.result(), f_miss.result()
+        signed_rows, missing_rows = pool.map(fetch_rows, (
+            "spoc/courseFaceTeachSignStudent/page/listAll",
+            "spoc/courseFaceTeachSignStudent/page/notSign",
+        ))
 
     merged = {}
-    for r in have + miss:
-        sid = str(r.get("studentId") or "")
-        if not sid or sid in merged:
+    for row in signed_rows + missing_rows:
+        student_id = str(row.get("studentId") or "")
+        if not student_id or student_id in merged:
             continue
-        st = r.get("signResultType")
-        st = str(st) if st is not None else "0"
-        merged[sid] = {
-            "name": r.get("studentName") or "",
-            "no": r.get("studentNo") or "",
-            "status": st,
-            "time": r.get("createTime") or r.get("signTime") or "",
-            "me": sid == me_id,
+        raw_status = row.get("signResultType")
+        status = str(raw_status) if raw_status is not None else "0"
+        merged[student_id] = {
+            "name": row.get("studentName") or "",
+            "no": row.get("studentNo") or "",
+            "status": status,
+            "statusText": _SIGN_STATUS_MAP.get(status, "未知"),
+            "time": row.get("createTime") or row.get("signTime") or "",
+            "me": student_id == my_student_id,
         }
 
     students = sorted(merged.values(), key=lambda x: (x.get("no") or "", x.get("name") or ""))
-    stats = {"total": len(students), "signed": 0, "late": 0, "leave": 0, "absent": 0}
-    for x in students:
-        st = x["status"]
-        if st == "1":
-            stats["signed"] += 1
-        elif st == "2":
-            stats["late"] += 1
-        elif st in ("3", "4", "5"):
-            stats["leave"] += 1
-        else:
-            stats["absent"] += 1
-        x["statusText"] = _SIGN_STATUS_MAP.get(st, "未知")
-
-    me = next((x for x in students if x.get("me")), None)
-    return {
-        "ok": True,
-        "sign": {
-            "date": s.get("teachDate", ""),
-            "title": s.get("teachTitle", ""),
-            "type": _SIGN_TYPE_MAP.get(str(s.get("signType", "")), "?"),
-            "start": s.get("startTime", ""),
-            "end": s.get("endTime", ""),
-        },
-        "stats": stats,
-        "students": students,
-        "me": me,
+    stats = {
+        "total": len(students),
+        "signed": sum(1 for x in students if x["status"] == "1"),
+        "late": sum(1 for x in students if x["status"] == "2"),
+        "leave": sum(1 for x in students if x["status"] in ("3", "4", "5")),
+        "absent": sum(1 for x in students if x["status"] not in ("1", "2", "3", "4", "5")),
     }
+    me = next((x for x in students if x.get("me")), None)
+    sign_meta = {
+        "date": sign_item.get("teachDate", ""),
+        "title": sign_item.get("teachTitle", ""),
+        "type": _SIGN_TYPE_MAP.get(str(sign_item.get("signType", "")), "?"),
+        "start": sign_item.get("startTime", ""),
+        "end": sign_item.get("endTime", ""),
+        **_sign_phase_fields(sign_item),
+    }
+    return {"ok": True, "sign": sign_meta, "stats": stats, "students": students, "me": me}
+
+
+def _refresh_sign_detail(client, sign_item):
+    """拉取单条签到实时详情并同步到缓存项，返回最新状态信息与手势。"""
+    sign_id = str(sign_item.get("signId") or "")
+    live_info = {
+        "state": sign_item.get("state"),
+        "startTime": sign_item.get("startTime") or "",
+        "endTime": sign_item.get("endTime") or "",
+    }
+    sign_type = str(sign_item.get("signType") or "")
+    gesture = sign_item.get("gesture") or ""
+    try:
+        detail = (client.api_get("spoc/courseFaceTeachSign/%s" % sign_id) or {}).get("data") or {}
+    except Exception:
+        detail = {}
+    if detail:
+        if detail.get("state") is not None:
+            live_info["state"] = str(detail["state"])
+        live_info["startTime"] = (detail.get("startTime") or detail.get("signStartTime")
+                                  or detail.get("beginTime") or live_info["startTime"])
+        live_info["endTime"] = detail.get("endTime") or detail.get("signEndTime") or live_info["endTime"]
+        sign_type = sign_type or str(detail.get("signType") or "")
+        gesture = gesture or detail.get("gesture") or ""
+        with _LOCK:
+            if live_info["state"] is not None:
+                sign_item["state"] = str(live_info["state"])
+            if live_info["startTime"]:
+                sign_item["startTime"] = live_info["startTime"]
+            if live_info["endTime"]:
+                sign_item["endTime"] = live_info["endTime"]
+    return live_info, sign_type, gesture
+
+
+def _makeup_required_resp(sign_id, msg):
+    return {"ok": False, "code": 409, "msg": msg, "sid": sign_id,
+            "ended": True, "needMakeup": True, "phase": "ended"}
 
 
 def api_sign_set_status(idx, sign_idx, sid="", status="1"):
-    """改签：把自己这条签到记录的出勤状态改成指定值。
-
-    只改自己——传进来的 studentId 一律按当前账号覆盖，不信任前端给的。
-    能改的时间窗和签到自己一样窄：服务端对已结束的签到连更新一起拒，
-    所以签到一结束，这里会和补签一样失败。
-    """
+    """修改当前登录账号在这条签到中的考勤状态。"""
     _need_login()
-    st = str(status)
-    if st not in ("1", "2", "3", "4", "5"):
+    target_status = str(status)
+    if target_status not in ("1", "2", "3", "4", "5"):
         raise RuntimeError("状态值不合法")
 
     course = _course_by_index(idx)
     signs, sign_idx = _pick_sign(course, idx, sign_idx, sid)
-    s = signs[sign_idx]
-    sign_id = s.get("signId") or ""
+    sign_item = signs[sign_idx]
+    sign_id = sign_item.get("signId") or ""
     if not sign_id:
         raise RuntimeError("这条签到缺少 signId，请刷新列表")
 
     class_id = course.get("classId", "")
     client = _client()
     me_id = str(course.get("studentId") or client.stu_id or "")
-    info = client.user_info or {}
+    user_info = client.user_info or {}
+    my_name = user_info.get("nickName", "")
+    my_no = str(user_info.get("userName", "") or "")
 
-    rec = {}
+    def is_me_row(row):
+        row_stu_id = str(row.get("studentId") or "")
+        if me_id and row_stu_id:
+            return row_stu_id == me_id
+        if my_no and row.get("studentNo"):
+            return str(row.get("studentNo")) == my_no
+        return bool(my_name and row.get("studentName") == my_name)
+
+    my_rec, list_all_ok = {}, False
     for path in ("spoc/courseFaceTeachSignStudent/page/listAll",
                  "spoc/courseFaceTeachSignStudent/page/notSign"):
+        if path.endswith("notSign") and not list_all_ok:
+            break
         try:
-            r = client.api_get(path, {
+            resp = client.api_get(path, {
                 "signId": sign_id, "classId": class_id, "studentId": me_id,
-                "pageNum": "1", "pageSize": "100",
+                "pageNum": "1", "pageSize": "300",
             })
-            rows = client.extract_rows(r) or []
-        except Exception as e:
-            _log("改签查记录失败(%s): %s" % (path.rsplit("/", 1)[-1], e), "WARNING")
+            if path.endswith("listAll") and isinstance(resp, dict) and resp.get("code") == 200:
+                list_all_ok = True
+            matched = [row for row in (client.extract_rows(resp) or []) if is_me_row(row)]
+        except Exception as exc:
+            _log("改签查记录失败(%s): %s" % (path.rsplit("/", 1)[-1], exc), "WARNING")
             continue
-        # 服务端可能忽略 studentId 过滤，本地再筛一遍，别改到同学头上
-        rows = [x for x in rows
-                if not me_id or not x.get("studentId") or str(x.get("studentId")) == me_id]
-        # 优先取带 id 的正式考勤行，只有它走得通 PUT 更新
-        pick = next((x for x in rows if x.get("id")), rows[0] if rows else None)
-        if pick:
-            rec = pick
+        picked = next((row for row in matched if row.get("id")), matched[0] if matched else None)
+        if picked:
+            my_rec = picked
             break
 
-    payload = {
-        "id": rec.get("id") or "",
+    if not list_all_ok and not my_rec.get("id"):
+        raise RuntimeError("查询考勤记录失败，请稍后重试")
+
+    res = sign_mod.do_sign_action(client, {
+        "id": my_rec.get("id") or "",
         "signId": sign_id,
-        "signResultType": st,
+        "signResultType": target_status,
         "classId": class_id,
         "courseId": course.get("courseId", ""),
         "courseInfoId": course.get("courseInfoId", ""),
-        "teachId": s.get("teachId") or "",
+        "teachId": sign_item.get("teachId") or "",
         "studentId": me_id,
-        "studentName": rec.get("studentName") or info.get("nickName", ""),
-        "studentNo": rec.get("studentNo") or info.get("userName", ""),
-        "gesture": s.get("gesture") or "",
-    }
-    res = sign_mod.do_sign_action(client, payload)
+        "studentName": my_rec.get("studentName") or my_name,
+        "studentNo": my_rec.get("studentNo") or my_no,
+        "gesture": sign_mod.gesture_for_api(sign_item.get("gesture")),
+    })
     ok = bool(res and res.get("code") == 200)
     if ok:
-        # 本地缓存跟着改，否则列表还显示旧状态，用户会以为没生效
         with _LOCK:
-            s["myStatus"] = st
-            if st != "0":
-                s["mySignTime"] = s.get("mySignTime") or time.strftime("%Y-%m-%d %H:%M:%S")
+            sign_item["myStatus"] = target_status
+            if target_status != "0":
+                sign_item["mySignTime"] = sign_item.get("mySignTime") or time.strftime("%Y-%m-%d %H:%M:%S")
         _save_sign_cache()
-    _log("[改签] signId=%s -> %s: %s" % (sign_id, st, res.get("msg", "")),
+    _log("[改签] signId=%s -> %s: %s" % (sign_id, target_status, res.get("msg", "")),
          "INFO" if ok else "WARNING")
     return {"ok": ok, "code": res.get("code") if res else 0,
-            "msg": (res or {}).get("msg", "请求失败"),
-            "status": st}
+            "msg": (res or {}).get("msg", "请求失败"), "status": target_status}
 
 
-def api_sign_one(idx, sign_idx, sid=""):
-    """补签：给一条「已结束、本人没有考勤记录」的签到补上。
-
-    硬闯「新建记录」这条路已经被服务端封死了（POST 一律返回
-    「签到时间已结束！」），所以这里走的是另一条实测可行的路：
-    临时把签到自身的 endTime 推到未来 → POST 建记录 → 立刻改回原值。
-
-    服务端的时间校验只认 endTime、不看 state（改完 endTime 后 state 仍是 2，
-    POST 照样放行），这是整条链路成立的原因。改动细节在
-    ZjyClient._open_sign_window / _restore_sign_window 里。
-
-    注意：窗口期（默认 60 秒）内同班其他人也能签到，所以窗口开得短，
-    并且无论 POST 成功与否都会在 finally 里恢复原时间。
-    """
+def api_sign_one(idx, sign_idx, sid="", allow_makeup=False):
+    """提交单条签到：未开始拦截，进行中正常签到，已截止仅在 allow_makeup=True 时开窗补签。"""
     _need_login()
     course = _course_by_index(idx)
     signs, sign_idx = _pick_sign(course, idx, sign_idx, sid)
-    s = signs[sign_idx]
-    sign_id = str(s.get("signId") or "")
+    sign_item = signs[sign_idx]
+    sign_id = str(sign_item.get("signId") or "")
     if not sign_id:
         raise RuntimeError("这条签到缺少 signId，请刷新列表")
 
-    status = s.get("myStatus")
-    if status is None:
-        status = s.get("status")
-    if str(status) == "1":
-        return {"ok": True, "msg": "已签到，无需补签", "sid": sign_id, "skipped": True}
+    current_status = sign_item.get("myStatus") if sign_item.get("myStatus") is not None else sign_item.get("status")
+    if str(current_status) == "1":
+        return {"ok": True, "msg": "已签到，无需重复签到", "sid": sign_id,
+                "skipped": True, "action": "sign"}
 
     client = _client()
-    sign_type = str(s.get("signType") or "")
-    gesture = str(s.get("gesture") or "")
-    # 手势签到必须带服务端下发的轨迹，列表里通常是空的，单独补一次详情
-    if sign_type == "2" and not gesture:
-        try:
-            d = client.api_get("spoc/courseFaceTeachSign/%s" % sign_id)
-            gesture = ((d or {}).get("data") or {}).get("gesture") or ""
-        except Exception:
-            gesture = ""
+    live_info, sign_type, gesture = _refresh_sign_detail(client, sign_item)
+    phase = sign_mod.sign_phase(live_info)
 
+    if phase == "upcoming":
+        return {"ok": False, "code": 400, "msg": "这次签到尚未开始，到点直接签到即可",
+                "sid": sign_id, "notStarted": True, "phase": "upcoming"}
+    if phase == "ended" and not allow_makeup:
+        return _makeup_required_resp(sign_id, "这次签到已截止，如需补签请确认后继续")
+
+    is_ended = phase == "ended"
+    action_name = "makeup" if is_ended else "sign"
     res = sign_mod.one_click_sign(client, {
         "signId": sign_id,
         "signType": sign_type,
-        "teachId": s.get("teachId") or "",
+        "teachId": sign_item.get("teachId") or "",
         "classId": course.get("classId", ""),
         "courseId": course.get("courseId", ""),
         "courseInfoId": course.get("courseInfoId", ""),
-        "isEnded": True,
+        "isEnded": is_ended,
+        "allowMakeup": bool(allow_makeup and is_ended),
         "gesture": gesture,
     }) or {}
     ok = bool(res.get("code") == 200)
     msg = res.get("msg", "请求失败")
     if not ok and "未开始" in msg:
-        # 还没开始的签到本来就签不了，别让用户以为补签坏了
-        msg = "这次签到还没开始，到点直接签到即可"
+        msg = "这次签到尚未开始，到点直接签到即可"
+    elif not ok and not allow_makeup and "已结束" in msg:
+        with _LOCK:
+            sign_item["state"] = "2"
+        return _makeup_required_resp(sign_id, "这次签到刚刚已截止，如需补签请确认后继续")
+
     if ok:
         _mark_signed(course, [sign_id], idx)
-    _log("[补签] signId=%s: %s" % (sign_id, res.get("msg", "")),
+    _log("[%s] signId=%s: %s" % ("补签" if is_ended else "签到", sign_id, res.get("msg", "")),
          "SUCCESS" if ok else "WARNING")
-    return {"ok": ok, "code": res.get("code", 0), "msg": msg, "sid": sign_id}
+    return {"ok": ok, "code": res.get("code", 0), "msg": msg,
+            "sid": sign_id, "action": action_name, "phase": phase}
 
 
 def _qr_matrix(payload):
-    """把扫码内容编成二维码矩阵（1=黑），交给前端 canvas 画。
-
-    用 qrcode 库而不是自己写编码器：版本选择、纠错块、掩码都是容易错的地方。
-    库不可用时返回 (None, 0)，前端会退化成只显示原始文本，不假装画了一个假码。
-    """
+    """生成二维码 0/1 矩阵，缺少 qrcode 库时返回 (None, 0)。"""
     try:
         import qrcode
-    except Exception as e:
-        _log("二维码库不可用：%s" % e, "WARNING")
-        return None, 0
-    try:
-        q = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M,
-                          box_size=1, border=0)
-        q.add_data(payload)
-        q.make(fit=True)
-        m = q.get_matrix()
-        return [[1 if c else 0 for c in row] for row in m], len(m)
-    except Exception as e:
-        _log("二维码生成失败：%s" % e, "WARNING")
+        qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=1, border=0)
+        qr.add_data(payload)
+        qr.make(fit=True)
+        matrix = qr.get_matrix()
+        return [[1 if cell else 0 for cell in row] for row in matrix], len(matrix)
+    except Exception as exc:
+        _log("二维码生成失败：%s" % exc, "WARNING")
         return None, 0
 
 
 def _qr_stamp(number):
-    """qrCodeNumber 是毫秒时间戳，反推这张码是什么时候刷出来的。"""
     try:
-        v = int(str(number)[:13])
+        millis = int(str(number)[:13])
     except Exception:
         return ""
-    if v < 1000000000000:
-        return ""
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(v / 1000.0))
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(millis / 1000.0)) if millis >= 1000000000000 else ""
 
 
 def _qr_obj(resp):
-    """把 generateQrCode 的各种返回形状统一成一个 dict。
-
-    实测返回 {code:200, msg:"{...}", data:null}，msg 是 JSON 字符串；
-    老版本和别的域见过 data 直接给对象、或整个响应就是对象，都兜一下。
-    """
+    """提取 generateQrCode 返回中的二维码 dict（兼容 msg JSON 串与 data 对象）。"""
     if not isinstance(resp, dict):
         return None
     for key in ("msg", "data"):
-        v = resp.get(key)
-        if isinstance(v, dict) and v.get("qrCodeNumber"):
-            return v
-        if isinstance(v, str) and v.strip().startswith("{"):
+        val = resp.get(key)
+        if isinstance(val, dict) and val.get("qrCodeNumber"):
+            return val
+        if isinstance(val, str) and val.strip().startswith("{"):
             try:
-                o = json.loads(v)
-                if isinstance(o, dict) and o.get("qrCodeNumber"):
-                    return o
+                parsed = json.loads(val)
+                if isinstance(parsed, dict) and parsed.get("qrCodeNumber"):
+                    return parsed
             except Exception:
                 pass
-    if resp.get("qrCodeNumber"):
-        return resp
-    return None
+    return resp if resp.get("qrCodeNumber") else None
 
 
 def api_sign_ticket(idx, sign_idx, sid=""):
-    """单次签到的"凭证"：手势轨迹 / 二维码内容。
-
-    数据来源都是签到详情 spoc/courseFaceTeachSign/{signId}：
-    - 手势 gesture 只在详情里有，列表接口 attendClass 恒为 null，形如 [0,3,6,7,8,5]
-    - 二维码 qrCode 是 JSON 字符串，qrCodeNumber 才是真正的扫码内容
-
-    二维码分两种情况：
-    - 进行中（state=1）：详情里那张可能是几十分钟前刷的，已经失效。
-      这时调 generateQrCode 向平台要当前这张（官方每 20 秒换一次）。
-      这个接口只是"取当前码"，不会把老师投屏上的码顶掉，可以放心调。
-    - 已结束（state=2）：平台不再刷新，详情里就是当时最后一张，调 generateQrCode
-      反而会拿到一个"现在"的时间戳，扫了也是无效的，所以不再请求。
-    """
+    """获取签到凭证（手势轨迹或二维码，进行中时拉取实时二维码）。"""
     _need_login()
     course = _course_by_index(idx)
     signs, sign_idx = _pick_sign(course, idx, sign_idx, sid)
-    s = signs[sign_idx]
-    sign_id = s.get("signId") or ""
+    sign_item = signs[sign_idx]
+    sign_id = sign_item.get("signId") or ""
     if not sign_id:
         raise RuntimeError("这条签到缺少 signId，请刷新列表")
 
     client = _client()
-    d = client.api_get("spoc/courseFaceTeachSign/%s" % sign_id)
-    if not d or str(d.get("code")) != "200" or not d.get("data"):
-        raise RuntimeError((d or {}).get("msg") or "取签到详情失败")
-    dd = d["data"]
+    resp = client.api_get("spoc/courseFaceTeachSign/%s" % sign_id)
+    if not resp or str(resp.get("code")) != "200" or not resp.get("data"):
+        raise RuntimeError((resp or {}).get("msg") or "取签到详情失败")
+    detail = resp["data"]
 
-    sign_type = str(dd.get("signType") or s.get("signType") or "")
-    start = dd.get("startTime") or s.get("startTime") or ""
-    end = dd.get("endTime") or s.get("endTime") or ""
-    state = str(dd.get("state") if dd.get("state") is not None else "")
-    teach_id = dd.get("teachId") or s.get("teachId") or ""
+    sign_type = str(detail.get("signType") or sign_item.get("signType") or "")
+    start = detail.get("startTime") or sign_item.get("startTime") or ""
+    end = detail.get("endTime") or sign_item.get("endTime") or ""
+    state = str(detail.get("state") if detail.get("state") is not None else "")
+    teach_id = detail.get("teachId") or sign_item.get("teachId") or ""
+    is_live = sign_mod.sign_phase({"state": state, "startTime": start, "endTime": end}) == "live"
 
-    if state in ("0", "1", "2"):
-        # 0 未开始 / 1 进行中 / 2 已结束，平台自己维护得比时间窗准
-        live = state == "1"
-    else:
-        now = time.strftime("%Y-%m-%d %H:%M:%S")
-        live = (not start or now >= str(start)) and (not end or now <= str(end))
-
-    out = {
+    result = {
         "ok": True,
         "signId": sign_id,
         "signType": sign_type,
         "type": _SIGN_TYPE_MAP.get(sign_type, "?"),
-        "title": dd.get("title") or s.get("teachTitle") or "",
+        "title": detail.get("title") or sign_item.get("teachTitle") or "",
         "start": start,
         "end": end,
         "state": state,
-        "live": live,
-        "signCount": dd.get("signCount"),
+        "live": is_live,
+        "signCount": detail.get("signCount"),
     }
 
     if sign_type == "2":
-        # gesture 转成 1-based 的九宫格序号串：行优先 1 2 3 / 4 5 6 / 7 8 9
-        raw = dd.get("gesture") or s.get("gesture") or ""
-        seq = sign_mod.convert_gesture(raw) if raw else ""
-        seq = "".join(ch for ch in str(seq) if ch.isdigit()) if seq else ""
-        out["gesture"] = seq
-        out["gestureText"] = " → ".join(seq) if seq else ""
+        raw_gesture = detail.get("gesture") or sign_item.get("gesture") or ""
+        seq = "".join(ch for ch in str(sign_mod.convert_gesture(raw_gesture) if raw_gesture else "") if ch.isdigit())
+        result["gesture"] = seq
+        result["gestureText"] = " → ".join(seq) if seq else ""
         if not seq:
-            out["note"] = "这条签到没有记录手势轨迹，可能老师发起的是免手势的普通签到"
+            result["note"] = "这条签到没有记录手势轨迹，可能老师发起的是免手势的普通签到"
 
     if sign_type == "3":
-        payload = ""
-        obj = None
-        if live:
+        payload, qr_data = "", None
+        if is_live:
             try:
-                obj = _qr_obj(client.api_get(
-                    "spoc/courseFaceTeachSign/generateQrCode/%s" % sign_id,
-                    {"teachId": teach_id}))
-            except Exception as e:
-                _log("取当前二维码失败：%s" % e, "WARNING")
-        if not obj:
-            raw = dd.get("qrCode") or ""
-            if raw:
-                try:
-                    obj = json.loads(raw) if isinstance(raw, str) else raw
-                except Exception:
-                    obj = None
-                if not isinstance(obj, dict):
-                    payload = str(raw)
-        if obj and not payload:
-            # 扫码认的就是这串：平台把签到 id 和编号一起编进码里，
-            # 学生端扫到后直接 parse 就知道是哪次签到、哪个编号
-            payload = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
-            out["refreshSec"] = obj.get("time") or 0
-            out["autoRefresh"] = str(obj.get("isRefresh") or "0") == "1"
+                qr_data = _qr_obj(client.api_get(
+                    "spoc/courseFaceTeachSign/generateQrCode/%s" % sign_id, {"teachId": teach_id}
+                ))
+            except Exception as exc:
+                _log("取当前二维码失败：%s" % exc, "WARNING")
+        if not qr_data and detail.get("qrCode"):
+            raw_qr = detail["qrCode"]
+            try:
+                qr_data = json.loads(raw_qr) if isinstance(raw_qr, str) else raw_qr
+            except Exception:
+                qr_data = None
+            if not isinstance(qr_data, dict):
+                payload = str(raw_qr)
+                qr_data = None
+        if qr_data and not payload:
+            payload = json.dumps(qr_data, separators=(",", ":"), ensure_ascii=False)
+            result["refreshSec"] = qr_data.get("time") or 0
+            result["autoRefresh"] = str(qr_data.get("isRefresh") or "0") == "1"
 
-        number = str((obj or {}).get("qrCodeNumber") or dd.get("qrCodeNumber") or "")
-        out["qrPayload"] = payload
-        out["qrNumber"] = number
-        out["qrStamp"] = _qr_stamp(number)
-        out["fromLive"] = bool(live and obj and obj.get("qrCodeNumber"))
+        qr_number = str((qr_data or {}).get("qrCodeNumber") or detail.get("qrCodeNumber") or "")
+        result.update({
+            "qrPayload": payload,
+            "qrNumber": qr_number,
+            "qrStamp": _qr_stamp(qr_number),
+            "fromLive": bool(is_live and qr_data and qr_data.get("qrCodeNumber")),
+        })
         if payload:
-            mat, size = _qr_matrix(payload)
-            out["qrMatrix"] = mat
-            out["qrSize"] = size
+            result["qrMatrix"], result["qrSize"] = _qr_matrix(payload)
         else:
-            out["note"] = "服务端没有返回这张签到的二维码内容"
+            result["note"] = "服务端没有返回这张签到的二维码内容"
 
-    return out
+    return result
 
 
 # ==================== 作业 / 考试 ====================
@@ -1847,16 +1828,16 @@ def api_speed_stop():
 
 
 def notif_stop():
-    """通知栏「停止」按钮的入口（被 Java 侧直接调用）。
-
-    返回 1 = 已经给在跑的任务发了停止请求；0 = 本来就没有在跑的任务（通知是残留的）；
-    -1 = 调用出错。三者要分开：只有 0 才该把前台服务收掉，出错时收掉等于让还在跑的
-    任务失去保活。
-    """
+    """通知栏停止入口（供 Java 调用）：1=已停止任务，0=无任务或已关值守，-1=失败。"""
     try:
-        return 1 if api_speed_stop().get("ok") else 0
-    except Exception as e:
-        _log("通知栏停止失败: %r" % (e,), "WARNING")
+        if api_speed_stop().get("ok"):
+            return 1
+        if _aw_enabled():
+            api_autowatch_set(enabled=False)
+            _log("已通过通知栏关闭自动签到值守", "INFO")
+        return 0
+    except Exception as exc:
+        _log("通知栏停止失败: %r" % (exc,), "WARNING")
         return -1
 
 
@@ -1880,27 +1861,33 @@ def api_login_start():
     return {"ok": True, "url": sso_url}
 
 
+def _close_cb_server():
+    with _CB_LOCK:
+        old = _CB_SRV[0]
+        _CB_SRV[0] = None
+    if old is not None:
+        try:
+            old.server_close()
+        except Exception:
+            pass
+
+
 def api_login_cancel():
-    """取消登录：让还在等回调的线程作废退出，避免用户取消后又被偷偷登录。"""
+    """取消登录并立即释放回调端口。"""
     with _LOCK:
         _LOGIN_GEN[0] += 1
         _STATE["login"] = {"pending": False, "url": "", "error": ""}
+    _close_cb_server()
     _log("已取消登录", "INFO")
     return {"ok": True}
 
 
 def _query_token(query):
-    """从回调 query 里取出 token。
-
-    SSO 页面是 `location.href = redirect + "?token=" + token` 直接拼的，没有
-    encodeURIComponent（见 sso 的 login chunk）。token 里若出现 '+'，parse_qs
-    会按表单规则把它变成空格，票就废了，服务端只会回一句「参数异常！」。
-    这里只解 %XX，'+' 原样保留。
-    """
+    """提取回调 token：只解码 %XX，保留未转义的 '+'。"""
     for part in query.split("&"):
-        k, _, v = part.partition("=")
-        if k == "token":
-            return unquote(v)
+        key, _, value = part.partition("=")
+        if key == "token":
+            return unquote(value)
     return ""
 
 
@@ -1950,22 +1937,48 @@ def _waiting_html():
 
 def _wait_callback(gen):
     from http.server import HTTPServer
+
+    class _CbServer(HTTPServer):
+        allow_reuse_address = True
+
+    _close_cb_server()
     srv = None
-    try:
-        srv = HTTPServer((CALLBACK_HOST, CALLBACK_PORT), _CbHandler)
-    except OSError as e:
-        _log("回调端口 %d 启动失败: %s" % (CALLBACK_PORT, e), "ERROR")
+    last_err = None
+    for _ in range(15):
+        try:
+            srv = _CbServer((CALLBACK_HOST, CALLBACK_PORT), _CbHandler)
+            break
+        except OSError as e:
+            last_err = e
+            time.sleep(0.1)
+    if srv is None:
+        _log("回调端口 %d 启动失败: %s" % (CALLBACK_PORT, last_err), "ERROR")
         with _LOCK:
             _STATE["login"] = {"pending": False, "url": "", "error": "端口被占用"}
         return
 
-    srv.timeout = 1
+    with _CB_LOCK:
+        if _LOGIN_GEN[0] != gen:
+            srv.server_close()
+            return
+        _CB_SRV[0] = srv
+
+    srv.timeout = 0.5
     deadline = time.time() + LOGIN_TIMEOUT
     try:
         while time.time() < deadline and not _CB_TOKEN[0] and _LOGIN_GEN[0] == gen:
-            srv.handle_request()
+            try:
+                srv.handle_request()
+            except OSError:
+                break
     finally:
-        srv.server_close()
+        with _CB_LOCK:
+            if _CB_SRV[0] is srv:
+                _CB_SRV[0] = None
+        try:
+            srv.server_close()
+        except Exception:
+            pass
 
     if _LOGIN_GEN[0] != gen:
         # 这一轮已被取消或被新一次登录取代，回调里的 token 交回池子，不做登录
@@ -2036,55 +2049,57 @@ def _auto_login(name):
 
 
 def _aw_on_login():
-    """任何形式的登录成功后调用：清上个账号现场，按配置拉起值守线程。"""
     try:
-        auto_sign.notify_login()
+        client = _client()
+        user_id = str((client.stu_id if client else "") or ((client.user_info or {}).get("nickName") if client else "") or "")
+        auto_sign.notify_login(user=user_id)
         auto_sign.start(_client)
         if _aw_enabled():
             _keep_alive(True, _aw_notify_text())
             _aw_keepalive_start()
-    except Exception as e:
-        _log("值守线程启动失败: %s" % e, "WARNING")
+    except Exception as exc:
+        _log("值守线程启动失败: %s" % exc, "WARNING")
 
 
 def api_login_saved(name):
     info = accounts.get_account(name)
     if not info:
         return {"ok": False, "msg": "账号不存在"}
-    token = info.get("token", "")
-    sso = info.get("ssoToken", "")
-    c = ZjyClient(sso_token=sso or None)
-    if token and c.apply_token(token):
-        _maybe_clear_user_cache((c.user_info or {}).get("nickName") or name)
-        with _LOCK:
-            _STATE["client"] = c
-        _save_auto(name)
-        _aw_on_login()
-        _log("已用保存的 Token 登录：%s" % (c.user_info or {}).get("nickName", ""), "SUCCESS")
-        return {"ok": True}
-    if sso and c.refresh_token_from_sso():
-        accounts.save_account(c, sso)
-        _maybe_clear_user_cache((c.user_info or {}).get("nickName") or name)
-        with _LOCK:
-            _STATE["client"] = c
-        _save_auto(name)
-        _aw_on_login()
-        _log("Token 已刷新并登录成功", "SUCCESS")
-        return {"ok": True}
-    return {"ok": False, "msg": "登录已过期，请重新登录"}
+    token, sso = info.get("token", ""), info.get("ssoToken", "")
+    client = ZjyClient(sso_token=sso or None)
+    if token and client.apply_token(token):
+        ok_msg = "已用保存的 Token 登录：%s" % (client.user_info or {}).get("nickName", "")
+    elif sso and client.refresh_token_from_sso():
+        accounts.save_account(client, sso)
+        ok_msg = "Token 已刷新并登录成功"
+    else:
+        return {"ok": False, "msg": "登录已过期，请重新登录"}
+
+    _maybe_clear_user_cache((client.user_info or {}).get("nickName") or name)
+    with _LOCK:
+        _STATE["client"] = client
+    _save_auto(name)
+    _aw_on_login()
+    _log(ok_msg, "SUCCESS")
+    return {"ok": True}
+
+
+def _stop_watch_keepalive():
+    auto_sign.stop(clear_enabled=False)
+    _aw_keepalive_stop()
+    with _LOCK:
+        task_running = bool((_STATE.get("task") or {}).get("running"))
+    if not task_running:
+        _keep_alive(False)
 
 
 def api_logout():
-    auto_sign.stop(clear_enabled=False)   # 停值守；开关状态保留，登录回来接着用
-    _aw_keepalive_stop()
+    _stop_watch_keepalive()
     with _LOCK:
         _STATE["client"] = None
         _STATE["auto"] = "none"
         _STATE["autoName"] = ""
-        task_running = bool((_STATE.get("task") or {}).get("running"))
-    if not task_running:
-        _keep_alive(False)   # 值守没了且没有任务在跑，前台服务一并撤掉
-    _save_auto(None)   # 用户主动退出，下次启动不再自动登录
+    _save_auto(None)
     _clear_user_cache()
     return {"ok": True}
 
@@ -2094,34 +2109,35 @@ def api_autowatch_get():
 
 
 def api_autowatch_set(enabled=None, threshold=None):
-    """改值守开关/阈值。enabled/threshold 传 None 表示不修改这一项。"""
     try:
         if enabled is not None:
             enabled = bool(enabled)
         if threshold is not None:
             threshold = max(0, min(50, int(threshold)))
         auto_sign.configure(enabled, threshold, client_getter=_client)
-        # 值守开着 = 前台服务挂着（息屏保活）；关了且没有任务在跑就撤掉
         if enabled is True:
             _keep_alive(True, _aw_notify_text())
             _aw_keepalive_start()
         elif enabled is False:
-            _aw_keepalive_stop()
-            with _LOCK:
-                task_running = bool((_STATE.get("task") or {}).get("running"))
-            if not task_running:
-                _keep_alive(False)
+            _stop_watch_keepalive()
         return {"ok": True, **auto_sign.state()}
-    except Exception as e:
-        _log("自动签到设置失败: %r" % (e,), "WARNING")
+    except Exception as exc:
+        _log("自动签到设置失败: %r" % (exc,), "WARNING")
         return {"ok": False, "msg": "设置失败，请稍后重试"}
 
 
 def api_delete_account(name):
     ok = accounts.delete_account(name)
+    was_active = False
     with _LOCK:
         if _STATE["client"] and (_STATE["client"].user_info or {}).get("nickName") == name:
             _STATE["client"] = None
+            was_active = True
+    if _load_auto() == name:
+        _save_auto(None)
+    if was_active:
+        _stop_watch_keepalive()
+        _clear_user_cache()
     return {"ok": bool(ok)}
 
 
@@ -2190,7 +2206,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, b"", "image/png")
             return
         host = (urlparse(u).hostname or "").lower()
-        if not u.startswith("http") or not host.endswith("icve.com.cn"):
+        if not u.startswith("http") or not (host == "icve.com.cn" or host.endswith(".icve.com.cn")):
             self._send(403, b"forbidden", "text/plain; charset=utf-8")
             return
         if not _IMG_DIR:
@@ -2330,7 +2346,8 @@ class _Handler(BaseHTTPRequestHandler):
                                                str(body.get("status") or "1")))
             elif path == "/api/sign/one":
                 self._json(api_sign_one(int(body.get("idx", 0)), int(body.get("sign", 0)),
-                                        str(body.get("sid") or "")))
+                                        str(body.get("sid") or ""),
+                                        bool(body.get("allowMakeup"))))
             elif path == "/api/sign/ticket":
                 self._json(api_sign_ticket(int(body.get("idx", 0)), int(body.get("sign", 0)),
                                            str(body.get("sid") or "")))

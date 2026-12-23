@@ -1,22 +1,4 @@
-"""自动签到值守线程。
-
-扫描与提交节奏设计：
-
-- 每 25 秒扫一轮。
-- 只看「今天的课堂」：一次请求拿全部课堂(60 秒缓存由调用侧控制)，每节课再拉
-  一次活动列表。请求量 = 1 + 今天节数，与值守多少门课程无关，所以不用做课程选择。
-- 发现进行中且自己无记录的签到，交给独立线程提交，扫描节奏不被等待阻塞；
-  同一场签到用 _PENDING 防止重复排队。
-- 「等人数」模式：阈值 > 0 时，每 5 秒问一次已签人数，最多等 30 秒；
-  等不够就本轮放弃(不消耗重试次数)，下一轮再看。三条兜底——
-  窗口只剩 90 秒、签到开始已超 3 分钟(小班人数可能永远不够阈值)、
-  人数接口拿不到——直接交，宁可早也不漏。
-- 同一条签到最多自动试 5 次(按 signId 记账)；服务端明确说「已签过/已结束」
-  直接停手。失败不写完成标记，下一轮自然重试。
-- 本模块只在应用进程存活时有效。息屏保活靠 TaskService（前台服务 +
-  WakeLock 续期）撑着；进程被系统回收时由开机接收器和看门狗闹钟拉回来，
-  再调 resume_autowatch() 恢复本线程。
-"""
+"""自动签到值守线程：定时巡检今日课堂，按人数阈值与兜底策略提交进行中的签到。"""
 
 import json
 import os
@@ -26,40 +8,38 @@ from datetime import datetime
 
 from utils import log
 
-# ---------- 策略常量 ----------
-FAST = 25.0          # 扫描间隔(秒)，开关开着就按这个节奏，不做时段区分
-IDLE = 30.0          # 未登录时的空等间隔(秒)。只查本地登录态，不发请求；
-                     # 放短一点，登录完成后值守能在半分钟内接上
-STALL_GAP = 120      # 两轮之间超过这个间隔，就认为进程被系统冻过（正常一轮 25~30 秒）
-MAX_TRY = 5          # 同一条签到最多自动尝试次数
-CROWD_POLL = 5.0     # 人数轮询间隔(秒)
-CROWD_WAIT = 30.0    # 单轮内等人最多等多久
-LAST_CHANCE = 90     # 窗口只剩这么多秒时无条件交
-WAIT_MAX_AGE = 180   # 签到开始超过这么多秒后无条件交
+SCAN_INTERVAL = 25.0
+IDLE_INTERVAL = 30.0
+STALL_GAP = 120
+MAX_TRY = 5
+CROWD_POLL = 5.0
+CROWD_WAIT = 30.0
+LAST_CHANCE = 90
+WAIT_MAX_AGE = 180
 
-_PENDING = set()                 # 正在提交的 signId，防重复排队
+FAST = SCAN_INTERVAL
+IDLE = IDLE_INTERVAL
+
+_PENDING = set()
 _PENDING_LOCK = threading.Lock()
 _STOP = threading.Event()
 _THREAD = None
 _THREAD_LOCK = threading.Lock()
 
 _CFG_LOCK = threading.Lock()
-_CFG = {"enabled": False, "threshold": 10, "aliveAt": 0}
-_ATTEMPTS = {}                   # signId -> 已尝试次数
-_STATS = {"date": "", "autoSigned": 0}   # 今天自动签成的条数
-CFG_FILE = None                  # start() 时赋值: APP_DIR/autowatch.json
+_CFG = {"enabled": False, "threshold": 10, "aliveAt": 0, "user": ""}
+_ATTEMPTS = {}
+_STATS = {"date": "", "autoSigned": 0}
+CFG_FILE = None
 
-# 心跳：最近一次扫描完成的时间（epoch 秒）。界面和通知栏用它判断值守是否还活着。
 _LAST_SCAN = 0.0
 _LAST_OK = 0.0
 _LAST_ERR = ""
 
-# 停摆检测：进程被系统冻结/杀掉时循环会中断，恢复后按两轮之间的空档判断。
-# 这是唯一能自动发现「用户没开自启动/后台高耗电」的信号，界面据此提示去设置。
 _LAST_LOOP = 0.0
 _LAST_SAVE = 0.0
-_STALL_GAP = 0       # 最近一次停摆时长(秒)，0 表示没发现
-_STALL_AT = 0        # 发现停摆的时刻
+_STALL_GAP = 0
+_STALL_AT = 0
 
 
 # ---------- 配置持久化 ----------
@@ -74,6 +54,7 @@ def _load_cfg():
         _CFG["enabled"] = bool(data.get("enabled"))
         _CFG["threshold"] = int(data.get("threshold") or 0)
         _CFG["aliveAt"] = int(data.get("aliveAt") or 0)
+        _CFG["user"] = str(data.get("user") or "")
         a = data.get("attempts") or {}
         if isinstance(a, dict):
             _ATTEMPTS = {k: v for k, v in a.items() if isinstance(v, int)}
@@ -95,6 +76,7 @@ def _save_cfg():
                 "enabled": _CFG["enabled"],
                 "threshold": _CFG["threshold"],
                 "aliveAt": int(_CFG.get("aliveAt") or 0),
+                "user": str(_CFG.get("user") or ""),
                 "attempts": dict(items),
                 "stats": _STATS,
             }, f, ensure_ascii=False)
@@ -137,50 +119,49 @@ def _epoch(t, hour_fallback=None):
     return None
 
 
-def _crowd_ready(client, teach_id, act):
-    """等班里签够 N 人再交。返回 False 表示本轮先不交(不消耗重试次数)。"""
-    need = int(_CFG.get("threshold") or 0)
-    if need <= 0 or not teach_id:
+def _crowd_ready(client, teach_id, act, class_id=""):
+    """等已签人数达阈值再提交；临近截止、超时或接口异常时直接放行。"""
+    required_count = int(_CFG.get("threshold") or 0)
+    if required_count <= 0 or not teach_id:
         return True
 
-    end_at = _epoch(act.get("endTime"))
-    start_at = _epoch(act.get("startTime"))
+    activity = act or {}
+    sign_id = str(activity.get("activityId") or "")
+    end_at = _epoch(activity.get("endTime"))
+    start_at = _epoch(activity.get("startTime"))
     deadline = time.time() + CROWD_WAIT
 
     while True:
         now = time.time()
-        left = (end_at - now) if end_at else None
-        if left is not None and left <= LAST_CHANCE:
-            return True                              # 兜底 1：快截止了
-        if start_at and now - start_at > WAIT_MAX_AGE:
-            return True                              # 兜底 2：已经等太久
-        try:
-            d = client.api_get("spoc/courseFaceTeachSignStudent/list",
-                               {"teachId": teach_id, "pageNum": "1", "pageSize": "1"})
-            signed = int((d or {}).get("total") or -1)
-        except Exception:
-            signed = -1
-        if signed < 0:
-            return True                              # 兜底 3：人数拿不到，签到优先于隐蔽
-        if signed >= need:
+        if (end_at and end_at - now <= LAST_CHANCE) or (start_at and now - start_at > WAIT_MAX_AGE):
             return True
-        if time.time() >= deadline:
-            return False                             # 本轮等不够，下轮再看
-        if not _sleep(CROWD_POLL):
-            return False                             # 值守被关，别再提交
+        params = {"teachId": teach_id, "pageNum": "1", "pageSize": "1"}
+        if sign_id:
+            params["signId"] = sign_id
+        if class_id:
+            params["classId"] = class_id
+        try:
+            resp = client.api_get("spoc/courseFaceTeachSignStudent/list", params)
+            # 0 为有效值，不能用 `or -1`
+            raw_total = resp.get("total") if (isinstance(resp, dict) and resp.get("code") == 200) else None
+            signed_count = int(raw_total) if raw_total is not None else -1
+        except Exception:
+            signed_count = -1
+        if signed_count < 0 or signed_count >= required_count:
+            return True
+        if time.time() >= deadline or not _sleep(CROWD_POLL):
+            return False
 
 
-def _auto_sign_one(client, cls, act):
-    """提交一场签到(在独立线程里跑)。"""
-    sign_id = act.get("activityId") or ""
-    teach_id = cls.get("id") or ""
-    label = "%s · %s" % (cls.get("courseName") or "课程", cls.get("classSection") or "")
+def _auto_sign_one(client, course_session, activity):
+    sign_id = activity.get("activityId") or ""
+    teach_id = course_session.get("id") or ""
+    label = "%s · %s" % (course_session.get("courseName") or "课程", course_session.get("classSection") or "")
     try:
         with _CFG_LOCK:
-            done = _ATTEMPTS.get(sign_id, 0)
-            if done >= MAX_TRY:
+            if _ATTEMPTS.get(sign_id, 0) >= MAX_TRY:
                 return
-        if not _crowd_ready(client, teach_id, act):
+        if not _crowd_ready(client, teach_id, activity, course_session.get("classId") or ""):
             return
 
         with _CFG_LOCK:
@@ -188,23 +169,22 @@ def _auto_sign_one(client, cls, act):
             _save_cfg()
 
         from sign import one_click_sign
-        # 手势签到（signType=2）必须带手势。活动列表接口的 gesture 恒为 null，
-        # 只有签到详情里有，所以这里单独补一次（只对手势签多发一个请求）。
-        gesture = act.get("gesture") or ""
-        if str(act.get("signType") or "") == "2" and not gesture:
+        gesture = activity.get("gesture") or ""
+        if str(activity.get("signType") or "") == "2" and not gesture:
             try:
-                d = client.api_get("spoc/courseFaceTeachSign/%s" % sign_id)
-                gesture = ((d or {}).get("data") or {}).get("gesture") or ""
+                detail = client.api_get("spoc/courseFaceTeachSign/%s" % sign_id)
+                gesture = ((detail or {}).get("data") or {}).get("gesture") or ""
             except Exception:
                 gesture = ""
         res = one_click_sign(client, {
             "signId": sign_id,
-            "signType": str(act.get("signType") or ""),
+            "signType": str(activity.get("signType") or ""),
             "teachId": teach_id,
-            "classId": cls.get("classId") or "",
-            "courseId": cls.get("courseId") or "",
-            "courseInfoId": cls.get("courseInfoId") or "",
+            "classId": course_session.get("classId") or "",
+            "courseId": course_session.get("courseId") or "",
+            "courseInfoId": course_session.get("courseInfoId") or "",
             "isEnded": False,
+            "allowMakeup": False,
             "gesture": gesture,
         })
         if res.get("code") == 200:
@@ -213,69 +193,76 @@ def _auto_sign_one(client, cls, act):
                 _STATS["autoSigned"] += 1
                 _save_cfg()
             log("自动签到成功: %s (%s)" % (label, res.get("msg", "")), "SUCCESS")
+            return
+
+        msg = str(res.get("msg") or "")
+        if any(word in msg for word in ("已签", "已结束", "已过", "过期")):
+            with _CFG_LOCK:
+                _ATTEMPTS[sign_id] = MAX_TRY
+                _save_cfg()
+        elif _ATTEMPTS.get(sign_id, 0) >= MAX_TRY:
+            log("自动签到失败(已试满 %d 次): %s · %s" % (MAX_TRY, label, msg), "WARNING")
         else:
-            msg = str(res.get("msg") or "")
-            # 服务端明确说死(已签过/已结束/已过时间)：再试也没用，直接停手
-            if "已签" in msg or "已结束" in msg or "已过" in msg or "过期" in msg:
-                with _CFG_LOCK:
-                    _ATTEMPTS[sign_id] = MAX_TRY
-                    _save_cfg()
-            elif _ATTEMPTS.get(sign_id, 0) >= MAX_TRY:
-                log("自动签到失败(已试满 %d 次): %s · %s" % (MAX_TRY, label, msg), "WARNING")
-            else:
-                log("自动签到未成功，下轮重试: %s · %s" % (label, msg), "WARNING")
-    except Exception as e:
-        log("自动签到异常: %s · %s" % (label, e), "WARNING")
+            log("自动签到未成功，下轮重试: %s · %s" % (label, msg), "WARNING")
+    except Exception as exc:
+        log("自动签到异常: %s · %s" % (label, exc), "WARNING")
     finally:
         with _PENDING_LOCK:
             _PENDING.discard(sign_id)
 
 
-def _scan_class(client, cls):
-    """处理一节课：返回该节课「进行中且我无记录」的签到数。"""
-    teach_id = cls.get("id") or ""
+def _scan_class(client, course_session):
+    """扫描单节课，返回待处理的进行中签到数。"""
+    teach_id = course_session.get("id") or ""
     if not teach_id:
         return 0
     try:
-        d = client.api_get("spoc/courseFaceTeachInfo/v2/student/info", {
-            "classId": cls.get("classId") or "",
-            "courseId": cls.get("courseId") or "",
+        resp = client.api_get_web("spoc/courseFaceTeachInfo/v2/student/info", {
+            "classId": course_session.get("classId") or "",
+            "courseId": course_session.get("courseId") or "",
             "id": teach_id,
             "requireType": "2",
             "teachId": teach_id,
-            "courseInfoId": cls.get("courseInfoId") or "",
+            "courseInfoId": course_session.get("courseInfoId") or "",
         })
-    except Exception as e:
-        log("值守拉取活动失败 %s: %s" % (cls.get("courseName"), e), "WARNING")
+    except Exception as exc:
+        log("值守拉取活动失败 %s: %s" % (course_session.get("courseName"), exc), "WARNING")
         return 0
-    acts = (d or {}).get("data") or []
-    if not isinstance(acts, list):
+    if not isinstance(resp, dict) or resp.get("code") != 200:
+        err_msg = resp.get("msg", "无响应") if isinstance(resp, dict) else "无响应"
+        code = resp.get("code") if isinstance(resp, dict) else None
+        log("值守拉取活动异常 %s: code=%s msg=%s" % (course_session.get("courseName"), code, str(err_msg)[:50]), "WARNING")
         return 0
 
-    mine = 0
-    for a in acts:
-        if not _is_sign(a):
+    activities = resp.get("data")
+    if not isinstance(activities, list):
+        return 0
+
+    pending_count = 0
+    for activity in activities:
+        if not _is_sign(activity) or str(activity.get("state") or "") != "1":
             continue
-        if str(a.get("state") or "") != "1":
-            continue                                  # 只处理进行中的
-        result = str(a.get("signResultType") if a.get("signResultType") is not None else "")
-        if result not in ("", "0"):
-            continue                                  # 已有记录(已签/迟到/请假…)
-        sign_id = a.get("activityId") or ""
+        raw_result = activity.get("signResultType")
+        if str(raw_result if raw_result is not None else "") not in ("", "0"):
+            continue
+        sign_id = activity.get("activityId") or ""
         with _CFG_LOCK:
             if _ATTEMPTS.get(sign_id, 0) >= MAX_TRY:
                 continue
-        mine += 1
+        pending_count += 1
         if not _CFG.get("enabled"):
-            continue                                  # 只提醒不提交的场景暂无，预留
+            continue
         with _PENDING_LOCK:
             if sign_id in _PENDING:
                 continue
             _PENDING.add(sign_id)
-        t = threading.Thread(target=_auto_sign_one, args=(client, cls, a),
-                             daemon=True, name="autosign-%s" % sign_id[:8])
-        t.start()
-    return mine
+        threading.Thread(
+            target=_auto_sign_one,
+            args=(client, course_session, activity),
+            daemon=True,
+            name="autosign-%s" % sign_id[:8],
+        ).start()
+    return pending_count
 
 
 def _round(client):
@@ -381,15 +368,20 @@ def restart(client_getter):
     start(client_getter)
 
 
-def notify_login():
-    """切换/恢复账号后调用：清掉上个账号的提交现场，按新配置重新拉起。"""
+def notify_login(user=""):
+    """切换/恢复账号后调用：切号时清掉上个账号的提交现场，同号恢复时保留当日计数。"""
     global _ATTEMPTS, _STATS
+    user = str(user or "")
     with _PENDING_LOCK:
         _PENDING.clear()
     with _CFG_LOCK:
-        _ATTEMPTS = {}
-        _STATS = {"date": "", "autoSigned": 0}
-    _load_cfg()
+        _load_cfg()
+        prev_user = str(_CFG.get("user") or "")
+        if not user or prev_user != user:
+            _ATTEMPTS = {}
+            _STATS = {"date": "", "autoSigned": 0}
+            _CFG["user"] = user
+            _save_cfg()
 
 
 def configure(enabled=None, threshold=None, client_getter=None):
