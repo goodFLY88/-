@@ -464,12 +464,26 @@ class BootApp(App):
         stage = "导入模块"
         try:
             import android_server
-            stage = "启动本地服务"
-            android_server.start(APP_DIR, WEB_PORT)
-            stage = "等待端口"
-            ok = self._wait_port()
-            if not ok:
-                err = "本地服务启动超时 (%s)" % APP_DIR
+            # 已有本应用的本地服务在运行（旧进程缓存未退出仍占着 8931 / 页面重入）：
+            # 直接复用现有服务，避免再次 bind 报 OSError [Errno 98] Address already in use
+            if self._existing_server():
+                stage = "复用本地服务"
+                ok = True
+            else:
+                stage = "启动本地服务"
+                try:
+                    android_server.start(APP_DIR, WEB_PORT)
+                except OSError as e:
+                    if getattr(e, "errno", None) == 98 and self._wait_port(timeout=4.0):
+                        stage = "复用本地服务"
+                        ok = True
+                    else:
+                        raise
+                if not ok:
+                    stage = "等待端口"
+                    ok = self._wait_port()
+                if not ok:
+                    err = "本地服务启动超时 (%s)" % APP_DIR
         except Exception as e:
             err = "本地服务启动失败: %s: %s" % (
                 type(e).__name__, str(e)[:120])
@@ -481,8 +495,19 @@ class BootApp(App):
             lambda dt: self._after_server(ok, err, detail), 0)
 
     @staticmethod
-    def _wait_port():
-        deadline = time.time() + 30
+    def _existing_server():
+        """端口上是否已有本应用的 /api/state 服务在跑。"""
+        try:
+            import urllib.request
+            with urllib.request.urlopen(HOME_URL + "api/state", timeout=1.5) as r:
+                data = r.read(400).decode("utf-8", "ignore")
+            return '"version"' in data
+        except Exception:
+            return False
+
+    @staticmethod
+    def _wait_port(timeout=30):
+        deadline = time.time() + timeout
         while time.time() < deadline:
             try:
                 s = socket.create_connection(("127.0.0.1", WEB_PORT), 0.3)
