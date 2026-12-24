@@ -153,42 +153,9 @@ def _android_context():
 
 
 def _make_insets_listener():
-    """Android 15+（targetSdk 35+）强制 edge-to-edge：给 WebView 加系统栏内边距，
-    让页面内容排在状态栏/导航栏之下，避免顶栏被状态栏压住。"""
-    from jnius import PythonJavaClass, java_method
-
-    class _InsetsListener(PythonJavaClass):
-        __javacontext__ = "app"
-        __javainterfaces__ = ["android/view/View$OnApplyWindowInsetsListener"]
-
-        @java_method("(Landroid/view/View;Landroid/view/WindowInsets;)Landroid/view/WindowInsets;")
-        def onApplyWindowInsets(self, view, insets):
-            try:
-                from jnius import autoclass
-                top = bottom = left = right = 0
-                try:
-                    WIT = autoclass("android.view.WindowInsets$Type")
-                    bars = insets.getInsets(WIT.systemBars())
-                    top = int(bars.top)
-                    bottom = int(bars.bottom)
-                    left = int(bars.left)
-                    right = int(bars.right)
-                    try:
-                        ime = insets.getInsets(WIT.ime())
-                        bottom = max(bottom, int(ime.bottom))
-                    except Exception:
-                        pass
-                except Exception:
-                    top = int(insets.getSystemWindowInsetTop())
-                    bottom = int(insets.getSystemWindowInsetBottom())
-                    left = int(insets.getSystemWindowInsetLeft())
-                    right = int(insets.getSystemWindowInsetRight())
-                view.setPadding(left, top, right, bottom)
-            except Exception:
-                pass
-            return insets
-
-    return _InsetsListener()
+    """已弃用：targetSdk 固定 34（非 edge-to-edge），系统自动把内容区排在状态栏之下，
+    不再给 WebView 手动加 padding（旧实现 WebView 不认 View padding，顶栏仍会压状态栏）。"""
+    return None
 
 
 def _show_webview(url):
@@ -238,12 +205,6 @@ def _show_webview(url):
                 activity.getWindow().setSoftInputMode(0x10)  # ADJUST_RESIZE
             except Exception:
                 pass
-            try:
-                listener = _make_insets_listener()
-                _webview_ref.append(listener)
-                web.setOnApplyWindowInsetsListener(listener)
-            except Exception as e:
-                print("[insets] listener 设置失败:", e, flush=True)
 
             # 叠在 Kivy SurfaceView 之上，不破坏 Kivy 生命周期
             activity.addContentView(web, LayoutParams(-1, -1))

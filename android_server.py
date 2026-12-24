@@ -772,6 +772,11 @@ def _sign_phase_fields(sign_item):
     }
 
 
+def _sign_status_text(raw):
+    st = str(raw if raw is not None else "0").strip()
+    return _SIGN_STATUS_MAP.get(st, ("状态 " + st) if st.isdigit() else "未知")
+
+
 def _slim_signs(signs):
     return [{
         "i": idx,
@@ -781,7 +786,7 @@ def _slim_signs(signs):
         "type": _SIGN_TYPE_MAP.get(str(item.get("signType", "")), "?"),
         "signType": str(item.get("signType", "")),
         "status": str(item.get("myStatus", "0")),
-        "statusText": _SIGN_STATUS_MAP.get(str(item.get("myStatus", "0")), "未知"),
+        "statusText": _sign_status_text(item.get("myStatus", "0")),
         "time": item.get("mySignTime", ""),
         "start": item.get("startTime", ""),
         "end": item.get("endTime", ""),
@@ -950,7 +955,7 @@ def api_sign_roster(idx, sign_idx, sid=""):
             "name": row.get("studentName") or "",
             "no": row.get("studentNo") or "",
             "status": status,
-            "statusText": _SIGN_STATUS_MAP.get(status, "未知"),
+            "statusText": _sign_status_text(status),
             "time": row.get("createTime") or row.get("signTime") or "",
             "me": student_id == my_student_id,
         }
@@ -1015,9 +1020,11 @@ def _makeup_required_resp(sign_id, msg):
 def api_sign_set_status(idx, sign_idx, sid="", status="1"):
     """修改当前登录账号在这条签到中的考勤状态。"""
     _need_login()
-    target_status = str(status)
-    if target_status not in ("1", "2", "3", "4", "5"):
+    target_status = str(status).strip()
+    # 标准状态 0~5 之外，允许自定义状态码（0~99 整数），原样透传给平台
+    if not (target_status.isdigit() and 0 <= int(target_status) <= 99):
         raise RuntimeError("状态值不合法")
+    target_status = str(int(target_status))
 
     course = _course_by_index(idx)
     signs, sign_idx = _pick_sign(course, idx, sign_idx, sid)

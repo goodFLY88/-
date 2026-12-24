@@ -53,7 +53,7 @@ android.extra_manifest_application_arguments = ./manifest_application_arguments.
 # 退 36（Android 16 稳定版，Play 2026-08 起的目标版本要求线）：
 # targetSdk 36 在安卓 17 真机上完全兼容运行（向下兼容是标准场景），
 # 且拿到 16KB 内存页支持才是安卓 17 不崩的关键（见下方 NDK 28c）。
-android.api = 36
+android.api = 34
 # NDK 必须 r27+，r28c 起完整支持 16KB 内存页对齐：
 # 安卓 15+ 新机（含全部安卓 17 机型）默认 16KB 页，旧 NDK 编出的 .so
 # 是 4KB 对齐，在这些设备上 dlopen 直接失败 → 启动闪退。

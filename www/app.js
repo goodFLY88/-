@@ -1362,8 +1362,32 @@ function openChangeStatus(i, from) {
         ? `<button class="statopt on" disabled><span>${t}</span><i>当前</i></button>`
         : `<button class="statopt" onclick="doChangeStatus(${i},'${v}')"><span>${t}</span><i>›</i></button>`
       ).join('')}
+      <button class="statopt" onclick="toggleCustomStat()"><span>自定义状态…</span><i>›</i></button>
     </div>
+    <div id="customStatRow" style="display:none;margin-top:10px;align-items:center;gap:8px">
+      <input id="customStatInput" class="ninput" type="number" inputmode="numeric" min="0" max="99" placeholder="状态码" style="width:96px" aria-label="自定义签到状态码">
+      <button class="btn sm" onclick="doCustomStatus(${i})">提交自定义</button>
+    </div>
+    <div class="muted" style="margin-top:10px">自定义可填平台状态码：0 未签到、1 已签到、2 迟到、3 请假、4 病假、5 事假；其它 0~99 数字原样提交。</div>
     <div class="muted" style="margin-top:12px">仅修改本人这条考勤记录，提交后立即生效。</div>`);
+}
+
+function toggleCustomStat() {
+  const row = document.getElementById('customStatRow');
+  if (!row) return;
+  const open = row.style.display !== 'flex';
+  row.style.display = open ? 'flex' : 'none';
+  if (open) {
+    const inp = document.getElementById('customStatInput');
+    if (inp) inp.focus();
+  }
+}
+
+function doCustomStatus(i) {
+  const inp = document.getElementById('customStatInput');
+  const v = ((inp && inp.value) || '').trim();
+  if (!/^\d{1,2}$/.test(v)) { toast('请输入 0~99 的数字状态码'); return; }
+  doChangeStatus(i, v);
 }
 
 function backFromChange() {
@@ -1376,7 +1400,7 @@ async function doChangeStatus(i, st) {
   S.statusBusy = 1;
   const reqIdx = S.courseIdx;
   const reqSid = signId(i);
-  const label = SIGN_STATUS_NAME[st] || '';
+  const label = SIGN_STATUS_NAME[st] || ('状态 ' + st);
   showBusySheet('正在提交改签…', `正在将状态修改为「${label}」，请勿关闭页面`);
   try {
     const r = await api('/api/sign/status', {
