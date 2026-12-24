@@ -1005,8 +1005,8 @@ function paintSigns(signs, cached) {
       const isEndedAbsent = absent && phase === 'ended';
       const isUpcomingAbsent = absent && phase === 'upcoming';
       const meta = [sign.type, signMetaText(sign, phase, absent)].filter(Boolean).join(' · ');
-      const rowCls = isLiveAbsent ? 'live' : (isEndedAbsent ? 'todo' : '');
-      const dateCls = isLiveAbsent ? ' live' : (isEndedAbsent ? ' hot' : '');
+      const rowCls = isLiveAbsent ? 'signlive' : (isEndedAbsent ? 'todo' : '');
+      const dateCls = isLiveAbsent ? ' signlive' : (isEndedAbsent ? ' hot' : '');
       const tagCls = isUpcomingAbsent ? 'grey' : (isLiveAbsent ? 'warn' : statusCls);
       const tagTxt = isUpcomingAbsent ? '未开始' : (sign.statusText || '未知');
       const badgeHtml = isLiveAbsent
@@ -1020,7 +1020,7 @@ function paintSigns(signs, cached) {
             <div class="d">${esc(meta || '课堂签到')}</div>
           </div>
           <div class="send">
-            ${canFix ? `<button class="btn sm sfix" onclick="event.stopPropagation();openChangeStatus(${sign.i})">改签</button>` : ''}
+            <button class="btn sm sfix" onclick="event.stopPropagation();openChangeStatus(${sign.i})">改签</button>
             ${isLiveAbsent ? `<button class="btn sm sgo" onclick="event.stopPropagation();doSignNow(${sign.i})">签到</button>` : ''}
             ${isEndedAbsent ? `<button class="btn sm sfix" onclick="event.stopPropagation();doMakeupSign(${sign.i})">补签</button>` : ''}
             <span class="tag ${tagCls}">${esc(tagTxt)}</span>
@@ -1229,15 +1229,16 @@ function paintRoster() {
   const meCls = !me ? 'bad'
     : (me.status === '0' ? (phase === 'upcoming' ? 'warn' : 'bad') : (me.status === '1' ? 'good' : 'warn'));
   let meAction = '';
-  if (me && fixable(me)) {
+  if (me) {
     meAction = `<button class="btn sm line" style="margin-left:auto" onclick="openChangeStatus(rosterSign,'roster')">改签</button>`;
-  } else if (me && isAbsent(me)) {
-    if (phase === 'live') {
-      meAction = `<button class="btn sm" style="margin-left:auto" onclick="doSignNow(rosterSign,'roster')">签到</button>`;
-    } else if (phase === 'ended') {
-      meAction = `<button class="btn sm line" style="margin-left:auto" onclick="doMakeupSign(rosterSign,'roster')">补签</button>`;
-    } else {
-      meAction = `<span class="tag grey" style="margin-left:auto">未开始</span>`;
+    if (isAbsent(me)) {
+      if (phase === 'live') {
+        meAction += `<button class="btn sm" onclick="doSignNow(rosterSign,'roster')">签到</button>`;
+      } else if (phase === 'ended') {
+        meAction += `<button class="btn sm line" onclick="doMakeupSign(rosterSign,'roster')">补签</button>`;
+      } else {
+        meAction += `<span class="tag grey">未开始</span>`;
+      }
     }
   }
   const meLine = me

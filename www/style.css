@@ -902,7 +902,7 @@ button.chip:not(.ok):not(.warn):not(.err).on {
 .sitem:last-child { border-bottom: 0; }
 .sitem:active { background: var(--surface-hover); }
 .sitem.todo { box-shadow: inset 3px 0 0 var(--err); }
-.sitem.live { box-shadow: inset 3px 0 0 var(--brand); }
+.sitem.signlive { box-shadow: inset 3px 0 0 var(--brand); }
 
 .shead {
   display: flex;
@@ -934,9 +934,9 @@ button.chip:not(.ok):not(.warn):not(.err).on {
 .sdate.hot { background: var(--err-soft); }
 .sdate.hot b { color: var(--err); }
 .sdate.hot span { color: var(--err); opacity: 0.78; }
-.sdate.live { background: var(--brand-soft); }
-.sdate.live b { color: var(--brand-deep); }
-.sdate.live span { color: var(--brand-deep); opacity: 0.82; }
+.sdate.signlive { background: var(--brand-soft); }
+.sdate.signlive b { color: var(--brand-deep); }
+.sdate.signlive span { color: var(--brand-deep); opacity: 0.82; }
 
 .sbody { min-width: 0; flex: 1 1 auto; }
 .sbody .n {
