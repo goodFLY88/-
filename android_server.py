@@ -1711,8 +1711,14 @@ def _is_net_noise(msg):
     return any(k in m for k in _NET_NOISE)
 
 
-def api_speed_start(idx, mode, scope, star=5, content="好", randomize=False, auto_exam=True):
+def api_speed_start(idx, mode, scope, star=5, content="好", randomize=False, auto_exam=True,
+                    custom_minutes=0):
     _need_login()
+    try:
+        custom_minutes = int(custom_minutes or 0)
+    except Exception:
+        custom_minutes = 0
+    custom_minutes = max(0, min(custom_minutes, 600))
     # scope 5 不是刷课，而是课后「课堂评价 + 自我总结」，共用同一套任务卡片
     evaluate_run = (scope == 5)
     # 先把 client 拿到手再置"运行中"：否则这一步抛异常，界面会永远停在"任务执行中"
@@ -1747,7 +1753,8 @@ def api_speed_start(idx, mode, scope, star=5, content="好", randomize=False, au
                     err = "%d 条提交失败，可重试" % res["failed"]
             else:
                 _stats = speed_course.run_speed_course(client, course, speed_type, simulate,
-                                                       auto_exam=bool(auto_exam)) or {}
+                                                       auto_exam=bool(auto_exam),
+                                                       custom_minutes=custom_minutes) or {}
                 _bad = int(_stats.get("progress_fail") or 0)
                 if _bad:
                     err = "%d 个课件没提交成功（网络波动或限流），再刷一次会自动只补这些" % _bad
@@ -2386,6 +2393,7 @@ class _Handler(BaseHTTPRequestHandler):
                     str(body.get("content") or "好")[:300],
                     bool(body.get("random")),
                     bool(int(body.get("autoExam", 1) or 0)),
+                    int(body.get("customMinutes", 0) or 0),
                 ))
             else:
                 self._json({"ok": False, "msg": "未知接口"}, 404)

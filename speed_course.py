@@ -68,7 +68,8 @@ DISCUSS_CONTENTS = [
 
 
 def run_speed_course(client: ZjyClient, course: dict, speed_type: str = "all",
-                     simulate_real: bool = False, auto_exam: bool = True) -> dict:
+                     simulate_real: bool = False, auto_exam: bool = True,
+                     custom_minutes: int = 0) -> dict:
     """一键自动刷课。
 
     :param client: ZjyClient 实例
@@ -76,6 +77,7 @@ def run_speed_course(client: ZjyClient, course: dict, speed_type: str = "all",
     :param speed_type: "all" | "progress" | "discussion"
     :param simulate_real: True=模拟真实(逐条间隔),False=快速并发
     :param auto_exam: 是否顺带自动答题。关闭时只刷进度/讨论,不碰作业和考试
+    :param custom_minutes: 自定义学习时长(分钟/课件)。>0 时每个课件都按该时长提交学习记录
     :return: {"progress_ok": int, "progress_fail": int},供上层判断是"部分失败"还是"整体失败"
     """
     class_id = course.get("classId", "")
@@ -92,7 +94,7 @@ def run_speed_course(client: ZjyClient, course: dict, speed_type: str = "all",
         # Part 1: 刷进度
         if speed_type in ["all", "progress"] and not stop_requested():
             _ok, _bad = _brush_progress(client, nickname, class_id, course_info_id, course_id,
-                                        ctype, simulate_real)
+                                        ctype, simulate_real, custom_minutes=custom_minutes)
             stats["progress_ok"], stats["progress_fail"] = int(_ok or 0), int(_bad or 0)
 
         # Part 1.5: 自动答题(进度刷完后,刷讨论前)
@@ -120,16 +122,34 @@ def run_speed_course(client: ZjyClient, course: dict, speed_type: str = "all",
 
 def _brush_progress(client: ZjyClient, nickname: str, class_id: str,
                      course_info_id: str, course_id: str, ctype: str,
-                     simulate_real: bool) -> tuple:
+                     simulate_real: bool, custom_minutes: int = 0) -> tuple:
     """刷课件进度:SPOC/MOOC/资源库三分支。返回 (成功数, 失败数)。"""
     log(f"[{nickname}] 🚀 开始秒刷课件进度...", "INFO")
+    custom_minutes = max(0, int(custom_minutes or 0))
+    if custom_minutes > 0:
+        log(f"[{nickname}] ⏱ 自定义学习时长已开启:每个课件按 {custom_minutes} 分钟提交", "INFO")
 
-    # 先扫描未完成的课件
-    leaf_cells = client.get_course_cells(course_info_id, class_id, course_id, include_completed=False, ctype=ctype)
+    # 先扫描未完成的课件;自定义时长模式下重刷全部课件(含已完成)以写入新时长
+    leaf_cells = client.get_course_cells(course_info_id, class_id, course_id,
+                                         include_completed=bool(custom_minutes), ctype=ctype)
     leaf_cells = [c for c in leaf_cells if (c.get("fileType") or "") not in ["作业", "测验", "考试", "讨论", "exam", "homework"]]
 
+    if custom_minutes > 0:
+        # 跳过已完成的图片课件(重刷会导致进度回退)
+        _skipped_img = 0
+        _filtered = []
+        for c in leaf_cells:
+            _ct = (c.get("fileType") or "").lower()
+            if _ct in IMAGE_TYPES and c.get("_speed", 0) >= 100:
+                _skipped_img += 1
+                continue
+            _filtered.append(c)
+        leaf_cells = _filtered
+        if _skipped_img > 0:
+            log(f"[{nickname}] 跳过 {_skipped_img} 个已完成的图片课件(避免重刷导致进度回退)", "INFO")
+
     # 全部已完成则重刷(加时长)
-    if not leaf_cells:
+    if not leaf_cells and custom_minutes <= 0:
         log(f"[{nickname}] 所有课件已完成,将全部重刷以增加时长...", "INFO")
         leaf_cells = client.get_course_cells(course_info_id, class_id, course_id, include_completed=True, ctype=ctype)
         leaf_cells = [c for c in leaf_cells if (c.get("fileType") or "") not in ["作业", "测验", "考试", "讨论", "exam", "homework"]]
@@ -212,14 +232,18 @@ def _brush_progress(client: ZjyClient, nickname: str, class_id: str,
         cell_type = (cell.get("fileType") or "").lower()
         file_url_raw = cell.get("fileUrl")
 
-        # 计算目标时长
-        total_time = _calculate_total_time(client, nickname, cell, idx, class_id, course_info_id,
-                                            course_id, ctype, cell_type, file_url_raw, mp4_duration_cache,
-                                            allow_block=simulate_real)
+        # 计算目标时长(自定义学习时长优先:每个课件固定按该分钟数提交)
+        if custom_minutes > 0:
+            total_time = custom_minutes * 60
+        else:
+            total_time = _calculate_total_time(client, nickname, cell, idx, class_id, course_info_id,
+                                                course_id, ctype, cell_type, file_url_raw, mp4_duration_cache,
+                                                allow_block=simulate_real)
 
         # 提交心跳
         submitted = _submit_heartbeat(client, nickname, cell, idx, len(leaf_cells), class_id, course_info_id,
-                                       course_id, ctype, cell_type, total_time, aes_key, simulate_real)
+                                       course_id, ctype, cell_type, total_time, aes_key, simulate_real,
+                                       custom=custom_minutes > 0)
 
         if submitted:
             success_count += 1
@@ -431,22 +455,25 @@ def _random_duration(cell_type: str) -> int:
 def _submit_heartbeat(client: ZjyClient, nickname: str, cell: dict, idx: int, total: int,
                       class_id: str, course_info_id: str, course_id: str,
                       ctype: str, cell_type: str, total_time: int,
-                      aes_key: Optional[str], simulate_real: bool) -> bool:
+                      aes_key: Optional[str], simulate_real: bool,
+                      custom: bool = False) -> bool:
     """提交心跳包,根据课程类型走不同分支。"""
     if ctype == "MOOC":
         return _submit_mooc_heartbeat(client, nickname, cell, idx, total, class_id, course_info_id,
-                                       course_id, cell_type, total_time, simulate_real)
+                                       course_id, cell_type, total_time, simulate_real, custom=custom)
     elif ctype == "RESOURCE":
         return _submit_resource_heartbeat(client, nickname, cell, course_info_id,
-                                           course_id, cell_type, total_time)
+                                           course_id, cell_type, total_time, custom=custom)
     else:
         return _submit_spoc_heartbeat(client, nickname, cell, class_id, course_info_id,
-                                      course_id, cell_type, total_time, aes_key, simulate_real)
+                                      course_id, cell_type, total_time, aes_key, simulate_real,
+                                      custom=custom)
 
 
 def _submit_mooc_heartbeat(client: ZjyClient, nickname: str, cell: dict, idx: int, total: int,
                             class_id: str, course_info_id: str, course_id: str,
-                            cell_type: str, total_time: int, simulate_real: bool) -> bool:
+                            cell_type: str, total_time: int, simulate_real: bool,
+                            custom: bool = False) -> bool:
     """MOOC 心跳提交:6个API探测 → 并发/模拟真实提交。"""
     cell_id = cell.get("id")
     is_image = cell_type in IMAGE_TYPES
@@ -474,6 +501,8 @@ def _submit_mooc_heartbeat(client: ZjyClient, nickname: str, cell: dict, idx: in
     heartbeat_count = min(total_time // heartbeat_interval, 600)
     if is_image:
         heartbeat_count = min(heartbeat_count, 5)
+    if custom:
+        heartbeat_count = 1  # 自定义时长:一次写入完整时长,不重复刷心跳
 
     # 探测可用 API
     working_api = _probe_mooc_api(client, mooc_record, heartbeat_interval)
@@ -626,7 +655,8 @@ def _mooc_fast_concurrent(client: ZjyClient, mooc_record: dict, heartbeat_count:
 
 def _submit_resource_heartbeat(client: ZjyClient, nickname: str, cell: dict,
                                 course_info_id: str, course_id: str,
-                                cell_type: str, total_time: int) -> bool:
+                                cell_type: str, total_time: int,
+                                custom: bool = False) -> bool:
     """资源库心跳提交:zyk 域明文 JSON,URL 末尾斜杠必需。"""
     cell_id = cell.get("id")
     is_image = cell_type in IMAGE_TYPES
@@ -636,6 +666,8 @@ def _submit_resource_heartbeat(client: ZjyClient, nickname: str, cell: dict,
     hb_count = min(hb_count, 200)
     if is_image:
         hb_count = min(hb_count, 5)
+    if custom:
+        hb_count = 1  # 自定义时长:一次写入完整时长
 
     ok_count = 0
     for _ in range(hb_count):
@@ -675,7 +707,8 @@ def _submit_resource_heartbeat(client: ZjyClient, nickname: str, cell: dict,
 def _submit_spoc_heartbeat(client: ZjyClient, nickname: str, cell: dict,
                             class_id: str, course_info_id: str, course_id: str,
                             cell_type: str, total_time: int,
-                            aes_key: Optional[str], simulate_real: bool) -> bool:
+                            aes_key: Optional[str], simulate_real: bool,
+                            custom: bool = False) -> bool:
     """SPOC 心跳提交:AES-128-ECB 加密,服务器每次+5秒。"""
     if not aes_key:
         log(f"[{nickname}] SPOC 刷课失败: AES 密钥为空(token缺失)", "ERROR")
@@ -691,6 +724,8 @@ def _submit_spoc_heartbeat(client: ZjyClient, nickname: str, cell: dict,
         page_count = int(cell.get("_pages") or 0)
         progress_num = page_count if page_count > 0 else total_time
         hb_count = min(max(1, (total_time + 9) // 10), 200)
+        if custom:
+            hb_count = 1  # 自定义时长:一次写入完整时长,不模拟逐次心跳
 
     record_proto = {
         "actualNum": progress_num, "classId": class_id, "courseInfoId": course_info_id,

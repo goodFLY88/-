@@ -19,6 +19,15 @@ const S = {
   restoring: false,
   mode: 1,
   scope: 1,
+  customMinOn: (function () {
+    try { return localStorage.getItem('icveCustomMinOn') === '1'; } catch (e) { return false; }
+  })(),
+  customMin: (function () {
+    try {
+      const v = parseInt(localStorage.getItem('icveCustomMin') || '30', 10);
+      return (v >= 1 && v <= 600) ? v : 30;
+    } catch (e) { return 30; }
+  })(),
   autoExam: (function () {
     try {
       const v = localStorage.getItem('autoExam');
@@ -2051,6 +2060,28 @@ function toggleAutoExam() {
   renderSpeed();
 }
 
+function toggleCustomMin() {
+  haptic(0);
+  S.customMinOn = !S.customMinOn;
+  try { localStorage.setItem('icveCustomMinOn', S.customMinOn ? '1' : '0'); } catch (e) { /* 忽略 */ }
+  renderSpeed();
+}
+
+function onCustomMinInput(v) {
+  const n = parseInt(String(v || '').replace(/[^0-9]/g, ''), 10);
+  if (!isNaN(n)) {
+    S.customMin = n;
+    try { localStorage.setItem('icveCustomMin', String(n)); } catch (e) { /* 忽略 */ }
+  }
+}
+
+function customMinutesForStart() {
+  if (!S.customMinOn || (S.scope !== 1 && S.scope !== 2)) return 0;
+  const n = parseInt(String(S.customMin), 10);
+  if (!(n >= 1 && n <= 600)) return -1;
+  return n;
+}
+
 function renderSpeed() {
   if (S.tab !== 'speed') return;
   if (S.courseIdx < 0) return paintPick();
@@ -2123,6 +2154,20 @@ function renderSpeed() {
       </div>
       <span class="sw${S.autoExam ? ' on' : ''}"><i></i></span>
     </div>` : ''}
+    ${(S.scope === 1 || S.scope === 2) ? `
+    <div class="examrow" onclick="toggleCustomMin()" role="switch" aria-checked="${S.customMinOn ? 'true' : 'false'}">
+      <div style="min-width:0;flex:1">
+        <div class="extitle">自定义学习时长</div>
+        <div class="exsub${S.customMinOn ? ' warn' : ''}">${S.customMinOn ? `开启：每个课件按 ${esc(S.customMin)} 分钟提交学习记录（含已完成课件）` : '默认按课件真实时长提交；开启后统一按填写的分钟数提交'}</div>
+      </div>
+      <span class="sw${S.customMinOn ? ' on' : ''}"><i></i></span>
+    </div>
+    ${S.customMinOn ? `<div class="examrow" style="cursor:default" onclick="event.stopPropagation()">
+      <div class="extitle" style="flex:1">学习时长（分钟 / 课件）</div>
+      <input class="ninput" type="number" inputmode="numeric" min="1" max="600" value="${esc(S.customMin)}"
+             aria-label="自定义学习时长分钟数" oninput="onCustomMinInput(this.value)">
+      <span class="exsub" style="margin:0">分钟</span>
+    </div>` : ''}` : ''}
   </div>`;
 
   if (S.scope === 5) {
@@ -2143,7 +2188,7 @@ function renderSpeed() {
   if (!running) {
     const actName = S.scope === 5 ? '开始批量评价' : '开始刷课任务';
     html += `<button class="btn" onclick="startSpeed()">${actName}</button>
-      ${S.scope === 5 ? '' : `<div class="note">已完成的小节会自动跳过；启动后任务在前台服务中持续执行，可切后台或锁屏。</div>`}`;
+      ${S.scope === 5 ? '' : `<div class="note">${(S.customMinOn && (S.scope === 1 || S.scope === 2)) ? '自定义学习时长已开启：全部课件（含已完成）都会按填写的分钟数重新提交；' : '已完成的小节会自动跳过；'}启动后任务在前台服务中持续执行，可切后台或锁屏。</div>`}`;
   }
 
   $view.innerHTML = html;
@@ -2189,17 +2234,24 @@ function paintChip() {
 function startSpeed() {
   const scope = S.scope;
   const autoExam = scope === 4 ? 1 : S.autoExam;
-  const warn = {
+  const cm = customMinutesForStart();
+  if (S.customMinOn && (scope === 1 || scope === 2) && cm < 0) {
+    toast('自定义学习时长需为 1~600 分钟');
+    return;
+  }
+  let warn = {
     1: '会提交学习进度和讨论内容，已完成的自动跳过。',
     2: '会把视频/课件进度推进到完成。',
     3: '会在讨论区发帖，内容显示在老师和同学那一侧。',
     4: '只处理作业和考试，不动学习进度和讨论。',
     5: '会为每堂课补填课堂评价与自我总结，内容会显示在老师那一侧。',
   }[scope] || '结果会真实写入平台。';
+  if (cm > 0) warn = '会重新提交所有课件（含已完成），学习时长统一按自定义分钟数写入平台。';
   const lines = [
     '课程：' + (courseTitle() || '未选择'),
     '范围：' + (SCOPE_NAME[scope] || '') + (scope !== 5 ? '（' + (S.mode === 1 ? '快速模式' : '模拟真实') + '）' : ''),
   ];
+  if (cm > 0) lines.push('学习时长：自定义 ' + cm + ' 分钟 / 课件');
   if (scope === 1 || scope === 4) {
     lines.push(autoExam
       ? '答题：包含课后小测 / 作业 / 考试自动提交，成绩以平台判分为准。'
@@ -2212,12 +2264,18 @@ function startSpeed() {
 }
 
 async function doStartSpeed() {
+  const cm = customMinutesForStart();
+  if (S.customMinOn && (S.scope === 1 || S.scope === 2) && cm < 0) {
+    toast('自定义学习时长需为 1~600 分钟');
+    return;
+  }
   try {
     const r = await api('/api/speed/start', {
       idx: S.courseIdx, mode: S.mode, scope: S.scope,
       autoExam: S.scope === 4 ? 1 : (S.autoExam ? 1 : 0),
       star: 5, random: S.rand ? 1 : 0,
       content: (S.comment || '好').trim() || '好',
+      customMinutes: cm > 0 ? cm : 0,
     }, 20000);
     S.task = r.task;
     if (S.tab === 'speed') renderSpeed();
